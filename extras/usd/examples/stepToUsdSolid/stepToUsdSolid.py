@@ -22,20 +22,23 @@ analytic face from its trimming edges (a NURBS face takes its surface's knot
 domain); and reads per-body / per-face colors from STEP styled items, decoded
 from the sRGB values a CAD system writes to the linear values displayColor
 holds. The
-plane-angle unit, the length unit (from the context of the bodies'
-representations) and the tolerance are read from the file.
+plane-angle unit, the length unit and the tolerance are read from the file:
+each body's from the context of the representation that holds it. Lengths are
+written in the file's unit, or in the one --units names, every length scaled.
 
-Scope: an assembly comes through as one Xform per NEXT_ASSEMBLY_USAGE_OCCURRENCE
-placement, with the part's bodies as BrepArray children; a body no placement
-reaches, like every body of a file with no assembly structure, is a top-level
-prim in its own coordinates. A body that is its part's only body is named after
-the part's STEP PRODUCT, and a body of a part with several records the part in
-its customData (body_products); every name is made a valid, unique USD name
-(product_names, _prim_name). This is a
-reference/sample importer, like the gsplat ply-to-usd sample -- not a production
-STEP importer.
+Scope: an assembly comes through as its product tree, one Xform per
+NEXT_ASSEMBLY_USAGE_OCCURRENCE nested under its parent's, each carrying its
+own placement. Each part's bodies are written once, as BrepArray children of a
+prim under the class /World/Parts, and every placement of the part references
+it (assembly_tree, _emit_tree). A body no placement reaches, like every body
+of a file with no assembly structure, is a top-level prim in its own
+coordinates. Names come from the STEP PRODUCTs, made valid USD names that never
+hold a double underscore; a placement adds __<n>, its count among the
+placements of that product (_Names), so no generated name spells a product's.
+This is a reference/sample importer, like the gsplat ply-to-usd sample -- not a
+production STEP importer.
 """
-import re, math
+import os, re, math
 from collections import Counter
 from pxr import Usd, UsdGeom, UsdSolid, Vt, Gf, Sdf
 
@@ -293,8 +296,8 @@ def detect_meters_per_unit(rd, ents, body_ids=None):
     representations that hold the bodies converted (body_ids; every body of
     the file when None). A unit the file declares for anything else, such as
     the metre of a material density, does not count. Where those
-    representations disagree, the first body's wins, with a warning: each part
-    would need its own scale. Without a body representation that names one,
+    representations disagree, the first body's wins, and each body is scaled
+    from its own (_BodySource). Without a body representation that names one,
     the length unit of the file's geometric contexts, if they agree. None
     where neither gives a unit."""
     if body_ids is None:
@@ -317,9 +320,9 @@ def detect_meters_per_unit(rd, ents, body_ids=None):
         if len(found) != 1:
             return None
     if len(set(found)) > 1:
-        print(f"  warning: the bodies' representations declare different length units "
-              f"({', '.join(f'{m:g} m' for m in sorted(set(found)))}); using the first, "
-              f"{found[0]:g} m")
+        print(f"  the bodies' representations declare different length units "
+              f"({', '.join(f'{m:g} m' for m in sorted(set(found)))}): the stage takes the "
+              f"first, {found[0]:g} m, and each body is scaled to it from its own")
     return found[0]
 
 def detect_length_uncertainty(rd, ents, meters_per_unit=None):
@@ -348,6 +351,45 @@ def detect_length_uncertainty(rd, ents, meters_per_unit=None):
                 if best is None or nm:
                     best = (val, "UNCERTAINTY_MEASURE_WITH_UNIT" + (":"+nm if nm else ""))
     return best if best else (None, "absent")
+
+def context_uncertainty(rd, ctx, meters_per_unit):
+    """The length uncertainty a representation context declares
+    (GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT), in units of meters_per_unit, or
+    None. Each part's context declares its own: the AmazingHand's Onshape
+    export writes 1e-8, 2e-5, 1e-6 and 2.59e-5 m across its 37 parts. An
+    uncertainty that is not a length (a plane angle's) does not count; of
+    several, the one named an accuracy wins, else the first."""
+    unc = _complex_parts(rd, ctx).get("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")
+    best = None
+    for u in (unc[0] if unc and isinstance(unc[0], list) else []):
+        if rd.typ(u) != "UNCERTAINTY_MEASURE_WITH_UNIT":
+            continue
+        a = rd.args(u)
+        val = _measure_value(a[0]) if a else None
+        umpu = length_unit_mpu(rd, a[1]) if len(a) > 1 and isinstance(a[1], tuple) else None
+        if not val or val <= 0 or not umpu:
+            continue
+        named = any(isinstance(x, str) and "ACCURACY" in x.upper() for x in a[2:])
+        if best is None or (named and not best[1]):
+            best = (val * umpu / float(meters_per_unit), named)
+    return best[0] if best else None
+
+def body_contexts(rd):
+    """{body_id: context ref}: the context of the representation that holds
+    each solid or sheet, which states the body's length unit and
+    uncertainty."""
+    out = {}
+    for r in rd.find(*_BODY_REPRESENTATIONS):
+        a = rd.args(("ref", r))
+        items = a[1] if len(a) > 1 and isinstance(a[1], list) else []
+        ctx = a[2] if len(a) > 2 and isinstance(a[2], tuple) else None
+        for x in items:
+            if isinstance(x, tuple) and x[0] == "ref" and rd.typ(x) in _BODY_TYPES:
+                out.setdefault(x[1], ctx)
+    return out
+
+#: The length units --units names, in metres.
+LENGTH_UNITS = {"m": 1.0, "cm": 0.01, "mm": 0.001, "um": 1e-6, "in": 0.0254, "ft": 0.3048}
 
 
 # ================================================================ knot expansion
@@ -1513,7 +1555,6 @@ def _vertices_off_edges_first(verts, edges, loops, loop_vidx):
     loop_vidx[:] = [new[v] if n == 0 else v for v, n in zip(loop_vidx, loops)]
     return len(off)
 
-
 # ================================================================ cavity orientation
 # A cavity's walls are an ORIENTED_CLOSED_SHELL around a base CLOSED_SHELL.
 # ISO 10303-42 has the base shell's face normals point out of the cavity,
@@ -2092,6 +2133,65 @@ def local_extent(verts):
     mx = [max(v[k] for v in verts) for k in range(3)]
     return (tuple(mn), tuple(mx))
 
+# ================================================================ length unit
+#: The entries of each curve and surface record that are lengths. Directions,
+#: axes, a cone's semi-angle, NURBS knots and weights are not.
+_LENGTH_KEYS = {
+    "BrepCurve3dLineAPI": ("origin",),
+    "BrepCurve3dCircleAPI": ("center", "radius"),
+    "BrepCurve3dEllipseAPI": ("center", "xRadius", "yRadius"),
+    "BrepCurve3dNurbAPI": ("controlVertices",),
+    "BrepSurfacePlaneAPI": ("origin",),
+    "BrepSurfaceCylinderAPI": ("origin", "radius"),
+    "BrepSurfaceConeAPI": ("origin", "radius"),
+    "BrepSurfaceSphereAPI": ("center", "radius"),
+    "BrepSurfaceTorusAPI": ("origin", "majorRadius", "minorRadius"),
+    "BrepSurfaceNurbAPI": ("controlVertices",),
+}
+#: Which of a face's (u, v) parameters are lengths: a plane's both, a
+#: cylinder's and a cone's height along the axis. Every other face parameter is
+#: an angle or a knot, and so is every edge parameter but a line's.
+_UV_LENGTHS = {"BrepSurfacePlaneAPI": (True, True), "BrepSurfaceCylinderAPI": (False, True),
+               "BrepSurfaceConeAPI": (False, True)}
+
+def scale_brep(b, s):
+    """Multiply every length of the brep dict b (extract_brep) by s, in
+    place: the same shape written in a unit 1/s times as long. Vertices; the
+    lengths of each curve and surface (_LENGTH_KEYS); a line edge's range,
+    which runs along its unit direction; the length parameters of each face's
+    window (_UV_LENGTHS); and each face's flux, which decides a cavity's sides
+    by its sign. Topology, directions, angles, knots and weights stay.
+    Scaling the extracted B-rep, rather than the STEP numbers as they are
+    read, keeps every decision the reader takes in the file's own unit, so
+    the topology is the same whatever unit it is written in."""
+    if s == 1.0:
+        return b
+    pt = lambda p: tuple(c * s for c in p)
+
+    def lengths(tok, g):
+        g = dict(g)
+        for k in _LENGTH_KEYS.get(tok, ()):
+            if k in g:
+                v = g[k]
+                g[k] = ([pt(p) for p in v] if k == "controlVertices"
+                        else pt(v) if isinstance(v, (tuple, list)) else v * s)
+        return g
+
+    b["verts"] = [pt(p) for p in b["verts"]]
+    for e in b["edges"]:
+        e["geom"] = lengths(e["ctok"], e["geom"])
+        if e["ctok"] == "BrepCurve3dLineAPI":
+            e["rng"] = (e["rng"][0] * s, e["rng"][1] * s)
+    for f in b["faces"]:
+        f["geom"] = lengths(f["stok"], f["geom"])
+        su, sv = _UV_LENGTHS.get(f["stok"], (False, False))
+        (u0, u1), (v0, v1) = f["rng"]
+        f["rng"] = ((u0 * s, u1 * s) if su else (u0, u1), (v0 * s, v1 * s) if sv else (v0, v1))
+        if f.get("flux"):
+            term, p, A = f["flux"]
+            f["flux"] = (term * s ** 3, pt(p), tuple(c * s * s for c in A))
+    return b
+
 # ================================================================ USD authoring (pxr)
 def _v3d(triples): return Vt.Vec3dArray([Gf.Vec3d(p[0], p[1], p[2]) for p in triples])
 def _v3f(triples): return Vt.Vec3fArray([Gf.Vec3f(p[0], p[1], p[2]) for p in triples])
@@ -2099,11 +2199,12 @@ def _dbl(xs): return Vt.DoubleArray([float(x) for x in xs])
 def _ui(xs): return Vt.UIntArray([int(x) for x in xs])
 def _tok(xs): return Vt.TokenArray(list(xs))
 
-def author_brep(stage, path, b, cfg, face_colors=None):
+def author_brep(stage, path, b, tol, face_colors=None):
     """Author one BrepArray prim from an extracted brep dict, using the typed
     UsdSolid schema classes. Topology arrays live on the BrepArray; geometry lives
-    on the applied surface/curve/point API schemas. face_colors (optional): one
-    color per face, authored as a uniform displayColor primvar."""
+    on the applied surface/curve/point API schemas. tol is its
+    brep:intersectTol3d, in the unit b is written in. face_colors (optional):
+    one color per face, authored as a uniform displayColor primvar."""
     ba = UsdSolid.BrepArray.Define(stage, path)
     prim = ba.GetPrim()
     reg = pack_regions(b)
@@ -2116,7 +2217,7 @@ def author_brep(stage, path, b, cfg, face_colors=None):
     nloops = len(b["loops"])
 
     # ---- topology (on the BrepArray) ----
-    ba.CreateBrepIntersectTol3dAttr(_dbl([cfg.intersect_tol]))
+    ba.CreateBrepIntersectTol3dAttr(_dbl([tol]))
     ba.CreateBrepRegionCountAttr(_ui(reg["regionCount"]))
     ba.CreateRegionShellCountAttr(_ui(reg["regionShellCount"]))
     ba.CreateRegionTypeAttr(_tok(reg["regionType"]))
@@ -2270,12 +2371,14 @@ def derive_tolerance(rd, ents, meters_per_unit=0.001):
     return max(MIN_INTERSECT_TOL * mm, unc / 20.0), unc, usrc
 
 # ================================================================ assembly graph
-def _a2p_matrix(rd, ref):
-    """The 4x4 of an AXIS2_PLACEMENT_3D, columns (x, y, z, origin)."""
+def _a2p_matrix(rd, ref, scale=1.0):
+    """The 4x4 of an AXIS2_PLACEMENT_3D, columns (x, y, z, origin), its
+    origin times scale: in the stage's unit when scale takes its
+    representation's unit there."""
     o, z, x = rd.placement(ref)
     x = vnorm(vsub(x, tuple(vdot(x, z) * z[k] for k in range(3))))
     y = vcross(z, x)
-    return (x, y, z, o)
+    return (x, y, z, tuple(c * scale for c in o))
 
 def _mat_mul(A, B):
     """Compose two (x, y, z, origin) frames: apply B, then A."""
@@ -2298,18 +2401,21 @@ def _frame_inverse(F):
 def _is_identity(M, tol=1e-12):
     return all(abs(M[i][k] - _IDENTITY[i][k]) <= tol for i in range(4) for k in range(3))
 
-def _idt_matrix(rd, idt_ref, rep1_is_parent):
+def _idt_matrix(rd, idt_ref, rep1_is_parent, scales=(1.0, 1.0)):
     """The placement an ITEM_DEFINED_TRANSFORMATION gives a child: its item in
     the child's representation mapped onto its item in the parent's,
     P(parent item) * P(child item)^-1. transform_item_1 lies in rep_1 and
     transform_item_2 in rep_2 (ISO 10303-43), so rep1_is_parent says which item
-    is the parent's. None when the operator is not two AXIS2_PLACEMENT_3Ds."""
+    is the parent's. scales takes each item's lengths, in its own
+    representation's unit, to the stage's, so a part in millimetres placed in
+    an assembly in metres lands where its millimetres say. None when the
+    operator is not two AXIS2_PLACEMENT_3Ds."""
     a = rd.args(idt_ref) if rd.typ(idt_ref) == "ITEM_DEFINED_TRANSFORMATION" else []
     frames = [x for x in a if isinstance(x, tuple) and x[0] == "ref"
               and rd.typ(x) == "AXIS2_PLACEMENT_3D"]
     if len(frames) < 2:
         return None
-    item1, item2 = _a2p_matrix(rd, frames[0]), _a2p_matrix(rd, frames[1])
+    item1, item2 = _a2p_matrix(rd, frames[0], scales[0]), _a2p_matrix(rd, frames[1], scales[1])
     parent, child = (item1, item2) if rep1_is_parent else (item2, item1)
     return _mat_mul(parent, _frame_inverse(child))
 
@@ -2354,10 +2460,16 @@ def _same_space(rd):
                 parent[a] = b
     return find
 
-def assembly_placements(rd):
-    """Resolve NEXT_ASSEMBLY_USAGE_OCCURRENCE (NAUO) placements into a flat list
-    of (shape_representation_ref, name, matrix), one per placed part or
-    subassembly, with matrices composed down the assembly tree.
+def assembly_tree(rd, rep_scale=None):
+    """The product tree of an assembly, as [root, ...]. Each node is a dict:
+
+        product   its PRODUCT's name as the file writes it, else the id
+        bodies    the solids and sheets of its own shape, in file order
+        M         its placement in its parent's coordinates, an (x, y, z,
+                  origin) frame; the identity for a root
+        nauo      the NEXT_ASSEMBLY_USAGE_OCCURRENCE that places it, as its
+                  (id, name); None for a root
+        children  the nodes it places, in file order
 
     The chain an AP214 export writes is
 
@@ -2376,13 +2488,19 @@ def assembly_placements(rd):
 
     An occurrence is placed once, by the first CONTEXT_DEPENDENT_SHAPE_REPRESENTATION
     that names it, and a root's own bodies once, however many of its
-    SHAPE_DEFINITION_REPRESENTATIONs reach them.
+    SHAPE_DEFINITION_REPRESENTATIONs reach them. A product that places itself,
+    directly or further down, is not entered again.
+
+    rep_scale(representation id), when given, is the factor that takes that
+    representation's lengths to the stage's unit (_idt_matrix): each placement
+    is in the stage's unit.
 
     Returns [] when the file has no assembly structure, which is the single-part
-    case and leaves the caller's flat path untouched."""
+    case and leaves every body to the caller's flat path."""
+    scale_of = rep_scale or (lambda _rep: 1.0)
     reps = _representations_by_definition(rd)
     space = _same_space(rd)
-    edges = []          # (parent_pd, child_pd, child_rep, matrix, occurrence name)
+    edges = []          # (parent_pd, child_pd, child_rep, matrix, (nauo id, name))
     seen = set()        # occurrences placed already: one placement each
     for cd in rd.find("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
         a = rd.args(("ref", cd))
@@ -2410,34 +2528,34 @@ def assembly_placements(rd):
         parent_reps = {space(r) for r in reps.get(parent_pd, [])}
         rep1_is_parent = rep1 not in child_reps and (rep2 in child_reps or rep1 in parent_reps)
         idt = next((x for x in wt if isinstance(x, tuple) and x[0] == "ref"), None)
-        M = _idt_matrix(rd, idt, rep1_is_parent) if idt is not None else None
+        M = (_idt_matrix(rd, idt, rep1_is_parent, (scale_of(srs[0][1]), scale_of(srs[1][1])))
+             if idt is not None else None)
         if M is None:
             print(f"  warning: CONTEXT_DEPENDENT_SHAPE_REPRESENTATION #{cd} places "
                   f"its part with no ITEM_DEFINED_TRANSFORMATION of two "
                   f"AXIS2_PLACEMENT_3Ds; the part is left unmoved")
             M = _IDENTITY
         child_rep = srs[0][1] if not rep1_is_parent else srs[1][1]
-        edges.append((parent_pd, child_pd, child_rep, M, _product_name(rd, pdrefs[1])))
+        na = rd.args(nauo)
+        occ = tuple(x.strip() if isinstance(x, str) else "" for x in (na[:2] + ["", ""])[:2])
+        edges.append((parent_pd, child_pd, child_rep, M, occ))
     if not edges:
         return []
 
     children = {}
-    for parent, child, rep, M, name in edges:
-        children.setdefault(parent, []).append((child, rep, M, name))
+    for parent, child, rep, M, occ in edges:
+        children.setdefault(parent, []).append((child, rep, M, occ))
     all_children = {c for _, c, _, _, _ in edges}
     roots = [p for p in children if p not in all_children]
+    bodies_of = solids_by_representation(rd)
+
+    def node(pd, bodies, M, occ, chain):
+        kids = [node(child, list(bodies_of.get(rep, ())), Mc, cocc, chain | {child})
+                for child, rep, Mc, cocc in children.get(pd, []) if child not in chain]
+        return dict(product=_product_name(rd, ("ref", pd), raw=True), bodies=bodies, M=M,
+                    nauo=occ, children=kids)
 
     out = []
-    def walk(pd, M, prefix, chain):
-        for child, rep, Mc, name in children.get(pd, []):
-            if child in chain:          # a cyclic file; stop rather than recurse forever
-                continue
-            label = name or f"part{len(out)}"
-            path = f"{prefix}___{label}" if prefix else label
-            Mw = _mat_mul(M, Mc)
-            out.append((rep, path, Mw))
-            walk(child, Mw, path, chain | {child})
-    bodies_of = solids_by_representation(rd)
     for r in roots:
         # A root's own bodies, once, however its SHAPE_DEFINITION_REPRESENTATIONs
         # reach them. Largest first, a representation is dropped when the kept
@@ -2453,8 +2571,20 @@ def assembly_placements(rd):
                 continue
             held |= bodies
             keep.append(rep)
-        out += [(rep, _product_name(rd, ("ref", r)), _IDENTITY) for rep in cands if rep in keep]
-        walk(r, _IDENTITY, "", {r})
+        own = []
+        for rep in cands:
+            if rep in keep:
+                own += [b for b in bodies_of.get(rep, ()) if b not in own]
+        out.append(node(r, own, _IDENTITY, None, {r}))
+    return out
+
+def tree_bodies(roots):
+    """Every body the nodes of a product tree hold, placed or not, as a set."""
+    out, stack = set(), list(roots)
+    while stack:
+        n = stack.pop()
+        out.update(n["bodies"])
+        stack += n["children"]
     return out
 
 def _product_name(rd, ref, raw=False):
@@ -2479,19 +2609,47 @@ def _product_name(rd, ref, raw=False):
     return ""
 
 def _prim_name(nm):
-    """A USD prim name from a STEP name: ASCII letters, digits and underscores,
-    never a leading digit; '' when nothing is left."""
-    nm = re.sub(r"[^A-Za-z0-9_]+", "_", nm if isinstance(nm, str) else "").strip("_")
+    """A USD prim name from a STEP name: ASCII letters, digits and single
+    underscores, never a leading digit; '' when nothing is left. Every run of
+    other characters and underscores becomes one underscore, so the name never
+    holds the double underscore _Names puts before a count: 'PB13-23-M_5_1'
+    becomes PB13_23_M_5_1, '112__4_15' _112_4_15."""
+    nm = re.sub(r"[^A-Za-z0-9]+", "_", nm if isinstance(nm, str) else "").strip("_")
     return "_" + nm if nm[:1].isdigit() else nm
 
-def _unique_name(nm, used):
-    """nm, or nm_1, nm_2, ... the first that is not in the set used; adds it."""
-    out, k = nm, 0
-    while out in used:
-        k += 1
-        out = f"{nm}_{k}"
-    used.add(out)
-    return out
+class _Names:
+    """Prim names that do not repeat within one namespace and never spell a
+    product's name (_prim_name never writes a double underscore).
+
+    A placement is ``<product>__<n>``: the n-th placement of a product of that
+    name, counting from 1 across the whole stage, so PB13-23-M_5's second
+    placement is PB13_23_M_5__2 and cannot be taken for the product
+    PB13-23-M_5_1, whose first is PB13_23_M_5_1__1. Every name is unique
+    across the stage, not only among siblings, because the viewers key a body
+    by the name of the prim that holds it. Anything else (a root, a body
+    outside the assembly, a part under /World/Parts) keeps its name, and one
+    that would repeat an earlier one becomes ``<name>__2``, ``<name>__3``."""
+    def __init__(self, reserved=()):
+        self.used = set(reserved)
+        self.count = Counter()
+
+    def _take(self, nm):
+        self.used.add(nm)
+        return nm
+
+    def placement(self, base):
+        while True:
+            self.count[base] += 1
+            nm = f"{base}__{self.count[base]}"
+            if nm not in self.used:
+                return self._take(nm)
+
+    def definition(self, base):
+        nm, k = base, 1
+        while nm in self.used:
+            k += 1
+            nm = f"{base}__{k}"
+        return self._take(nm)
 
 def product_names(rd):
     """{solid_ref: name} for every solid that is the only solid of a part, named
@@ -2588,7 +2746,7 @@ def resolve_colors(rd, ents, solid_refs):
     items. A body-level style (the styled item targets the solid) wins outright;
     otherwise the most common face color is the body color. OVER_RIDING styles beat
     plain ones at the same target. Returns (body_colors_by_solid_index,
-    {face_ref: color})."""
+    {face_ref: color}, {color: the sRGB value the file writes for it})."""
     sidx = {s: k for k, s in enumerate(solid_refs)}
     face_to_solid = {}
     for s in solid_refs:
@@ -2611,16 +2769,21 @@ def resolve_colors(rd, ents, solid_refs):
                "red": (1.0, 0.0, 0.0), "green": (0.0, 1.0, 0.0),
                "blue": (0.0, 0.0, 1.0), "yellow": (1.0, 1.0, 0.0),
                "magenta": (1.0, 0.0, 1.0), "cyan": (0.0, 1.0, 1.0)}
+    srgb = {}
+    def linear(raw):
+        lin = tuple(round(_linear(c), 4) for c in raw)
+        srgb.setdefault(lin, tuple(float(c) for c in raw))
+        return lin
     def dig_colour(node, depth=0):
         if depth > 12: return None
         if isinstance(node, tuple) and node[0] == "ref":
             e = ents.get(node[1])
             if not e: return None
             if e[0] == "COLOUR_RGB":
-                return tuple(round(_linear(e[1][k]), 4) for k in (1, 2, 3))
+                return linear([e[1][k] for k in (1, 2, 3)])
             if e[0] in ("DRAUGHTING_PRE_DEFINED_COLOUR", "PRE_DEFINED_COLOUR"):
                 nm = (e[1][0] or "").lower() if e[1] else ""
-                return _PREDEF.get(nm)
+                return linear(_PREDEF[nm]) if nm in _PREDEF else None
             for x in e[1]:
                 c = dig_colour(x, depth + 1)
                 if c: return c
@@ -2658,7 +2821,7 @@ def resolve_colors(rd, ents, solid_refs):
             out[si] = body_level[si][1]
         elif si in tally:
             out[si] = tally[si].most_common(1)[0][0]
-    return out, {ref: c for ref, (_ov, c) in face_col.items()}
+    return out, {ref: c for ref, (_ov, c) in face_col.items()}, srgb
 
 def face_refs_for_solid(rd, solid):
     """ADVANCED_FACE refs of one solid in extract_brep's exact face order, so a
@@ -2684,78 +2847,190 @@ def _usd_matrix(M):
                        z[0], z[1], z[2], 0.0,
                        o[0], o[1], o[2], 1.0)
 
-def _emit_assembly(stage, rd, cfg, placed, srmap, colors, face_col, solids, verbose, used,
-                   products=None):
-    """One Xform per placement, carrying the composed transform unless it is
-    the identity, with that part's bodies as BrepArray children: ``brep`` for a
-    part with one body, ``brep_<j>`` for several. convert passes every body no
-    assembly placement reaches as an identity placement of its own.
+#: The class prim under /World whose children are the parts of an assembly:
+#: each distinct part's bodies, written once for its placements to reference.
+PARTS = "Parts"
 
-    Geometry stays in the part's own coordinate system, where the STEP authored
-    it; the placement is the only thing that moves. Each placement authors its
-    own copy of the part's BrepArrays. The Xform takes the bodies' colour when
-    they share one; otherwise each BrepArray takes its own. ``products``
-    (body_products) records, on a lone body that is one of several of its
-    part, the part it belongs to (customData stepToUsdSolid:product), since
-    its prim cannot be named after it."""
-    sidx = {sref: k for k, sref in enumerate(solids)}
-    for sr, nm, M in placed:
-        name = _unique_name(_prim_name(nm) or f"part_{sr}", used)
-        xf = UsdGeom.Xform.Define(stage, f"/World/{name}")
-        if not _is_identity(M):
-            xf.AddTransformOp().Set(_usd_matrix(M))
-        part_solids = srmap[sr]
-        body_cols = [colors.get(sidx.get(sref, -1)) for sref in part_solids]
-        common = body_cols[0] if all(c == body_cols[0] for c in body_cols) else None
-        if common:
-            cpv = UsdGeom.PrimvarsAPI(xf.GetPrim()).CreatePrimvar(
+class _BodySource:
+    """Each body of a file, read in its own unit and written in the stage's.
+
+    A body's length unit and tolerance come from the context of the
+    representation that holds it (body_contexts): its length unit, else the
+    file's, and its declared uncertainty over 20, floored at
+    MIN_INTERSECT_TOL, as derive_tolerance takes the file's. A context that
+    declares no uncertainty falls back to derive_tolerance's for the whole
+    file. The reader takes every decision in the body's own unit (Config), and
+    scale_brep then writes the result in the stage's. tolerances counts the
+    bodies by (brep:intersectTol3d in the stage's unit, where it came from)."""
+    def __init__(self, rd, ents, angle_scale, file_mpu, stage_mpu):
+        self.rd, self.ents, self.angle_scale = rd, ents, angle_scale
+        self.file_mpu, self.stage_mpu = file_mpu, stage_mpu
+        self.ctx = body_contexts(rd)
+        self._file_tol = {}
+        self.tolerances = Counter()
+
+    def mpu(self, s):
+        """Metres per unit of body s's own lengths."""
+        ctx = self.ctx.get(s)
+        return (_context_length_mpu(self.rd, ctx) if ctx else None) or self.file_mpu
+
+    def config(self, s):
+        mpu = self.mpu(s)
+        ctx = self.ctx.get(s)
+        unc = context_uncertainty(self.rd, ctx, mpu) if ctx else None
+        if unc is not None:
+            tol, acc, src = max(MIN_INTERSECT_TOL * 0.001 / mpu, unc / 20.0), unc, "its context"
+        else:
+            if mpu not in self._file_tol:
+                self._file_tol[mpu] = derive_tolerance(self.rd, self.ents, mpu)
+            tol, unc, src = self._file_tol[mpu]
+            acc = unc if src.startswith("UNCERTAINTY") else None
+        return Config(angle_scale=self.angle_scale, intersect_tol=tol, meters_per_unit=mpu,
+                      accuracy=acc), src
+
+    def brep(self, s):
+        """Body s as extract_brep reads it, in the stage's unit, and its
+        brep:intersectTol3d in that unit."""
+        cfg, src = self.config(s)
+        scale = self.mpu(s) / self.stage_mpu
+        b = scale_brep(extract_brep(self.rd, cfg, [s]), scale)
+        tol = cfg.intersect_tol * scale
+        self.tolerances[(tol, src)] += 1
+        return b, tol
+
+def _emit_bodies(stage, path, bodies, source, colours, verbose=False):
+    """Author the bodies (solid and sheet ids) as BrepArray children of the
+    Xform at path: ``brep`` for one, ``brep_<j>`` for several. The Xform takes
+    the bodies' colour when they share one, each BrepArray its own otherwise,
+    and a body whose faces differ in colour one colour a face (a uniform
+    displayColor). Beside a body colour, customData stepToUsdSolid:colour
+    keeps the sRGB value the file writes; displayColor is linear (_linear).
+    colours is (body colour by solid index, colour by face, sRGB by colour,
+    solid index by solid)."""
+    rd = source.rd
+    body_col, face_col, srgb, sidx = colours
+    holder = stage.GetPrimAtPath(path)
+    cols = [body_col.get(sidx.get(s, -1)) for s in bodies]
+    common = cols[0] if all(c == cols[0] for c in cols) else None
+    if common:
+        UsdGeom.PrimvarsAPI(holder).CreatePrimvar(
+            "displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.constant
+        ).Set(Vt.Vec3fArray([Gf.Vec3f(*common)]))
+        holder.SetCustomDataByKey("stepToUsdSolid:colour", Gf.Vec3d(*srgb[common]))
+    for j, s in enumerate(bodies):
+        b, tol = source.brep(s)
+        body = cols[j]
+        fcolors = None
+        frefs = face_refs_for_solid(rd, s)
+        if len(frefs) == len(b["faces"]):
+            styled = {face_col.get(fr[1]) for fr in frefs}
+            if len(styled) == 1 and None not in styled and styled != {body}:
+                # Every face styled alike: a face's style beats its solid's,
+                # so the faces' colour is the body's as shown.
+                body = styled.pop()
+            base = body or (0.6, 0.6, 0.6)
+            fcolors = [face_col.get(fr[1], base) for fr in frefs]
+        bpath = f"{path}/" + ("brep" if len(bodies) == 1 else f"brep_{j}")
+        author_brep(stage, bpath, b, tol, face_colors=fcolors)
+        if body and body != common:
+            prim = stage.GetPrimAtPath(bpath)
+            cpv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
                 "displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.constant)
-            cpv.Set(Vt.Vec3fArray([Gf.Vec3f(*common)]))
-        label, nbodies = (products or {}).get(part_solids[0], (None, 0)) \
-            if len(part_solids) == 1 else (None, 0)
-        if label and nbodies > 1:
-            xf.GetPrim().SetCustomDataByKey("stepToUsdSolid:product", label)
-        for j, sref in enumerate(part_solids):
-            b = extract_brep(rd, cfg, [sref])
-            body = body_cols[j]
-            fcolors = None
-            frefs = face_refs_for_solid(rd, sref)
-            if len(frefs) == len(b["faces"]):
-                styled = {face_col.get(fr[1]) for fr in frefs}
-                if len(styled) == 1 and None not in styled and styled != {body}:
-                    # Every face styled alike: a face's style beats its solid's,
-                    # so the faces' colour is the body's as shown.
-                    body = styled.pop()
-                base = body or (0.6, 0.6, 0.6)
-                fcolors = [face_col.get(fr[1], base) for fr in frefs]
-            child = "brep" if len(part_solids) == 1 else f"brep_{j}"
-            path = f"/World/{name}/{child}"
-            author_brep(stage, path, b, cfg, face_colors=fcolors)
-            if body and body != common:
-                cpv = UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).CreatePrimvar(
-                    "displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.constant)
-                if not cpv.HasAuthoredValue():
-                    cpv.Set(Vt.Vec3fArray([Gf.Vec3f(*body)]))
-            if verbose:
-                errs = self_check(b)
-                cav = b.get("cavities") or []
-                nrule = sum(c["byRule"] for c in cav)
-                ncav = nrule + sum(c["byVolume"] for c in cav)
-                print(f"  {name + '/' + child:32} faces={len(b['faces']):5} "
-                      f"verts={len(b['verts']):6} "
-                      f"selfcheck={'OK' if not errs else str(len(errs)) + 'err'}"
-                      + (f" cavities={ncav}" if ncav else "")
-                      + (f" ({nrule} read by ISO 10303-42's rule)" if nrule else ""))
+            if not cpv.HasAuthoredValue():
+                cpv.Set(Vt.Vec3fArray([Gf.Vec3f(*body)]))
+            prim.SetCustomDataByKey("stepToUsdSolid:colour", Gf.Vec3d(*srgb[body]))
+        if verbose:
+            errs = self_check(b)
+            cav = b.get("cavities") or []
+            nrule = sum(c["byRule"] for c in cav)
+            ncav = nrule + sum(c["byVolume"] for c in cav)
+            print(f"  {bpath[len('/World/'):]:40} faces={len(b['faces']):5} "
+                  f"verts={len(b['verts']):6} tol={tol:.3g} "
+                  f"selfcheck={'OK' if not errs else str(len(errs)) + 'err'}"
+                  + (f" cavities={ncav}" if ncav else "")
+                  + (f" ({nrule} read by ISO 10303-42's rule)" if nrule else ""))
+
+def _walk(nodes):
+    stack = list(nodes)
+    while stack:
+        n = stack.pop()
+        yield n
+        stack += n["children"]
+
+def _emit_tree(stage, roots, source, colours, names, verbose=False):
+    """Author an assembly's product tree (assembly_tree) under /World and
+    return {bodies: the part prim that holds them}.
+
+    Each root is an Xform under /World named after its product, and each
+    placement an Xform under its parent's, named <product>__<n> (_Names),
+    carrying its placement in its parent's coordinates unless that is the
+    identity. Each distinct part, a product's own bodies, is written once, as
+    an Xform under the class /World/Parts holding them as BrepArrays
+    (_emit_bodies), and every root or placement of the product references it
+    (an internal reference). A placement's bodies are then
+    <placement>/brep, its own name the key the viewers know the body by.
+
+    The placements are not instanceable: stage.Traverse() and SMLib's
+    import_breps do not descend into instances, so neither the viewers nor
+    SMLib would find their bodies. The class is under /World, beside the
+    roots, so that a consumer that turns /World turns the parts with it.
+
+    customData stepToUsdSolid on each Xform: product, the PRODUCT's name as
+    the file writes it; on a placement, instance, the
+    NEXT_ASSEMBLY_USAGE_OCCURRENCE's id, and instanceName, its name where
+    that is not the product's; on a part, colour (_emit_bodies), which its
+    placements compose."""
+    parts = {}
+    part_names = _Names()
+
+    def part(node):
+        key = tuple(node["bodies"])
+        if key not in parts:
+            path = f"/World/{PARTS}/" + part_names.definition(_prim_name(node["product"]) or "part")
+            prim = UsdGeom.Xform.Define(stage, path).GetPrim()
+            if node["product"]:
+                prim.SetCustomDataByKey("stepToUsdSolid:product", node["product"])
+            _emit_bodies(stage, path, list(key), source, colours, verbose)
+            parts[key] = path
+        return parts[key]
+
+    def emit(path, node, root):
+        xf = UsdGeom.Xform.Define(stage, path)
+        prim = xf.GetPrim()
+        if node["bodies"]:
+            prim.GetReferences().AddInternalReference(part(node))
+        if not root and not _is_identity(node["M"]):
+            xf.AddTransformOp().Set(_usd_matrix(node["M"]))
+        if node["product"]:
+            prim.SetCustomDataByKey("stepToUsdSolid:product", node["product"])
+        if node["nauo"]:
+            nid, nname = node["nauo"]
+            if nid:
+                prim.SetCustomDataByKey("stepToUsdSolid:instance", nid)
+            if nname and nname != node["product"]:
+                prim.SetCustomDataByKey("stepToUsdSolid:instanceName", nname)
+        for child in node["children"]:
+            emit(f"{path}/" + names.placement(_prim_name(child["product"]) or "part"), child, False)
+
+    if any(n["bodies"] for n in _walk(roots)):
+        stage.CreateClassPrim(f"/World/{PARTS}")
+    for root in roots:
+        emit("/World/" + names.definition(_prim_name(root["product"]) or "assembly"), root, True)
+    return parts
 
 def convert(inp, out, up_axis="Z", meters_per_unit=None, verbose=True):
-    """Convert one STEP file to a UsdSolid stage: one Xform + BrepArray prim per
-    body, solids and sheets (SHELL_BASED_SURFACE_MODEL) alike, or for an
-    assembly one Xform per placement with its part's bodies as BrepArray
-    children, under a /World Xform (_emit_assembly writes both). A body's Xform
-    is named after its part's PRODUCT when the part has that one body
-    (solid_name). Output format follows the extension (.usda text or .usdc
-    binary crate). metersPerUnit is ``meters_per_unit``, else the file's length
-    unit (detect_meters_per_unit), else 0.001; the tolerances follow it."""
+    """Convert one STEP file to a UsdSolid stage under a /World Xform: an
+    assembly's product tree with each distinct part written once
+    (_emit_tree), and one Xform + BrepArray prim per body no placement
+    reaches, solids and sheets (SHELL_BASED_SURFACE_MODEL) alike, named after
+    its part's PRODUCT when the part has that one body (solid_name). Output
+    format follows the extension (.usda text or .usdc binary crate).
+
+    metersPerUnit is meters_per_unit when it is given, every length scaled to
+    it from its body's own unit (scale_brep, _idt_matrix); otherwise the
+    file's length unit (detect_meters_per_unit), else 0.001, and a body in
+    that unit is written as the file has it. Each body's tolerance comes from
+    its own context (_BodySource)."""
     with open(inp, errors="replace") as f:
         ents = parse_step(f.read())
     rd = Reader(ents)
@@ -2765,52 +3040,68 @@ def convert(inp, out, up_axis="Z", meters_per_unit=None, verbose=True):
     if not solids:
         raise SystemExit(f"{inp}: no MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS solids "
                          "or SHELL_BASED_SURFACE_MODEL sheets found")
-    if meters_per_unit is None:
-        meters_per_unit = detect_meters_per_unit(rd, ents, solids) or 0.001
-    tol, unc, usrc = derive_tolerance(rd, ents, meters_per_unit)
-    cfg = Config(angle_scale=angle_scale, intersect_tol=tol, meters_per_unit=meters_per_unit,
-                 accuracy=unc if usrc.startswith("UNCERTAINTY") else None)
-    colors, face_col = resolve_colors(rd, ents, solids)
+    file_mpu = detect_meters_per_unit(rd, ents, solids) or 0.001
+    stage_mpu = float(meters_per_unit) if meters_per_unit else file_mpu
+    source = _BodySource(rd, ents, angle_scale, file_mpu, stage_mpu)
+    body_col, face_col, srgb = resolve_colors(rd, ents, solids)
+    colours = (body_col, face_col, srgb, {s: k for k, s in enumerate(solids)})
+
+    def rep_scale(rep):
+        a = rd.args(("ref", rep))
+        ctx = a[2] if len(a) > 2 and isinstance(a[2], tuple) else None
+        return ((_context_length_mpu(rd, ctx) if ctx else None) or file_mpu) / stage_mpu
+
+    roots = assembly_tree(rd, rep_scale)
+    placed = tree_bodies(roots)
+    loose = [(i, s) for i, s in enumerate(solids) if s not in placed]
     if verbose:
         unit = "degrees" if abs(angle_scale - math.pi / 180) < PERIOD_TOL else "radians"
         nsheet = sum(1 for x in solids if rd.typ(("ref", x)) == "SHELL_BASED_SURFACE_MODEL")
         print(f"[{inp}] {len(ents)} entities, {len(solids) - nsheet} solid(s), "
-              f"{nsheet} sheet(s); plane-angle unit = {unit}; "
-              f"metersPerUnit = {meters_per_unit:g}; "
-              f"intersectTol3d = {tol:g} model units ({usrc})")
+              f"{nsheet} sheet(s); plane-angle unit = {unit}; length unit = {file_mpu:g} m"
+              + (f", written in {stage_mpu:g} m (lengths x{file_mpu / stage_mpu:g})"
+                 if stage_mpu != file_mpu else ""))
+        if roots:
+            placements = [n for r in roots for n in _walk(r["children"])]
+            print(f"  assembly: {len(placements)} placements "
+                  f"({sum(1 for n in placements if n['children'])} of subassemblies) "
+                  f"of {len({tuple(n['bodies']) for r in roots for n in _walk([r]) if n['bodies']})} "
+                  f"distinct part(s), {len(placed)} bodies")
+        if roots and loose:
+            print(f"  {len(loose)} body(ies) outside the assembly, left unplaced")
 
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z if up_axis.upper() == "Z" else UsdGeom.Tokens.y)
-    UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+    UsdGeom.SetStageMetersPerUnit(stage, stage_mpu)
     world = UsdGeom.Xform.Define(stage, "/World")
     stage.SetDefaultPrim(world.GetPrim())
-
-    placements = assembly_placements(rd)
-    srmap = solids_by_representation(rd)
-    placed = [(sr, nm, M) for sr, nm, M in placements if srmap.get(sr)]
-    nplaced = len(placed)
-    if placed and verbose:
-        uniq = len({sr for sr, _, _ in placed})
-        print(f"  assembly: {len(placed)} placements of {uniq} unique part(s), "
-              f"{sum(len(srmap[sr]) for sr, _, _ in placed)} bodies")
-    # A body no placement reaches stays where its own representation puts it:
-    # an identity placement of its own, named by solid_name.
-    placed_solids = {s for sr, _, _ in placed for s in srmap[sr]}
-    names = product_names(rd)
-    loose = [(i, s) for i, s in enumerate(solids) if s not in placed_solids]
-    if placed and loose and verbose:
-        print(f"  {len(loose)} body(ies) outside the assembly, left unplaced")
+    names = _Names(reserved=[PARTS] if placed else [])
+    parts = _emit_tree(stage, roots, source, colours, names, verbose)
+    # A body no placement reaches stays where its own representation puts it,
+    # under a top-level Xform named by solid_name.
+    prod_names, products = product_names(rd), body_products(rd)
     for i, s in loose:
-        srmap[("loose", s)] = [s]
-        placed.append((("loose", s), solid_name(rd, s, i, names), _IDENTITY))
-    _emit_assembly(stage, rd, cfg, placed, srmap, colors, face_col, solids, verbose,
-                   set(), products=body_products(rd))
-
-    stage.Export(out)
+        path = "/World/" + names.definition(solid_name(rd, s, i, prod_names))
+        prim = UsdGeom.Xform.Define(stage, path).GetPrim()
+        label = products.get(s, (None, 0))[0]
+        if label:
+            prim.SetCustomDataByKey("stepToUsdSolid:product", label)
+        _emit_bodies(stage, path, [s], source, colours, verbose)
+    layer = stage.GetRootLayer()
+    layer.customLayerData = {"stepToUsdSolid": {
+        "source": os.path.basename(inp), "sourceMetersPerUnit": file_mpu}}
+    # The layer, not the stage: Usd.Stage.Export flattens, which would write
+    # every part again under each placement that references it.
+    if not layer.Export(out):
+        raise SystemExit(f"cannot write {out}")
     if verbose:
-        nbreps = sum(len(srmap[sr]) for sr, _, _ in placed)
-        print(f"wrote {out} ({nbreps} brep prim(s)"
-              + (f", {nplaced} placement(s))" if nplaced else ")"))
+        for (tol, src), n in sorted(source.tolerances.items()):
+            print(f"  intersectTol3d {tol:g} ({tol * stage_mpu * 1000:g} mm) on {n} "
+                  f"body(ies), from {src}")
+        nb = sum(len(k) for k in parts) + len(loose)
+        print(f"wrote {out} ({nb} BrepArray prim(s)"
+              + (f": {len(parts)} part(s) under /World/{PARTS}, {len(loose)} outside the assembly"
+                 if parts else "") + ")")
 
 def main():
     import argparse
@@ -2820,12 +3111,17 @@ def main():
     ap.add_argument("output", help="output USD file (.usd / .usda / .usdc)")
     ap.add_argument("--up-axis", choices=["Y", "Z"], default="Z",
                     help="stage up axis (default Z)")
-    ap.add_argument("--meters-per-unit", type=float, default=None,
-                    help="stage metersPerUnit (default: the file's length unit, "
-                         "else 0.001, i.e. millimetres)")
+    unit = ap.add_mutually_exclusive_group()
+    unit.add_argument("--units", choices=sorted(LENGTH_UNITS, key=LENGTH_UNITS.get),
+                      help="write every length in this unit, scaled from the file's; "
+                           "metersPerUnit follows (default: the file's length unit, "
+                           "lengths as the file writes them)")
+    unit.add_argument("--meters-per-unit", type=float, default=None,
+                      help="--units as metres per unit: 0.001 writes millimetres")
     ap.add_argument("-q", "--quiet", action="store_true", help="suppress per-solid output")
     args = ap.parse_args()
-    convert(args.input, args.output, args.up_axis, args.meters_per_unit, verbose=not args.quiet)
+    mpu = LENGTH_UNITS[args.units] if args.units else args.meters_per_unit
+    convert(args.input, args.output, args.up_axis, mpu, verbose=not args.quiet)
 
 if __name__ == "__main__":
     main()

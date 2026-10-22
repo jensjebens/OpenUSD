@@ -188,11 +188,12 @@ def _EmitStyle(emit, target, rgb):
 
 
 def _EmitBox(emit, point, direction, unit, reversedFaces, dx, solidName, surfaceModel=False,
-             curvesAgainst=False, cavity=None):
+             curvesAgainst=False, cavity=None, size=1.0):
     """Emit the box above, moved dx along x, as a MANIFOLD_SOLID_BREP named
     solidName (surfaceModel: a SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL);
-    return its id. curvesAgainst and cavity: see _MakeBoxStep."""
-    V = [(x + dx, y, z) for x, y, z in _V]
+    return its id. curvesAgainst and cavity: see _MakeBoxStep. size scales
+    the box, so a box written in metres can be the one above in millimetres."""
+    V = [(size * x + dx, size * y, size * z) for x, y, z in _V]
     pt = {i: emit(point(v)) for i, v in enumerate(V)}
     vtx = {i: emit("VERTEX_POINT('',#%d)" % pt[i]) for i in range(len(V))}
 
@@ -416,6 +417,63 @@ def _EmitContext(emit, unit, uncertainty):
                 "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#%d))"
                 "GLOBAL_UNIT_ASSIGNED_CONTEXT((#%d,#%d,#%d))"
                 "REPRESENTATION_CONTEXT('',''))" % (unc, length, angle, solid))
+
+
+def _MakeAssemblyStep(parts, placements):
+    """Return an AP214 STEP file of an assembly, as a string: the product
+    'root', in millimetres, placing parts. parts is a list of (PRODUCT name,
+    length unit "mm" or "m", length uncertainty in that unit, colour or
+    None): each the box above, written in its unit (a box in metres is 0.01
+    wide), in a representation whose context has that unit and uncertainty,
+    its solid styled with the colour, an (r, g, b) as a STEP file writes it.
+    placements is a list of (part index, (x, y, z) in millimetres), each a
+    NEXT_ASSEMBLY_USAGE_OCCURRENCE that places the part there, with ids
+    NAUO1, NAUO2, ... and no name, its relationship naming the child's
+    representation first as the CAx-IF recommends."""
+    rows, emit, point, direction, unitVector = _StepRows()
+    app = emit("APPLICATION_CONTEXT('core data for automotive mechanical "
+               "design processes')")
+
+    def product(name, rep):
+        prod = emit("PRODUCT('%s','%s','',(#%d))" % (
+            name, name, emit("PRODUCT_CONTEXT('',#%d,'mechanical')" % app)))
+        pd = emit("PRODUCT_DEFINITION('design','',#%d,#%d)" % (
+            emit("PRODUCT_DEFINITION_FORMATION('','',#%d)" % prod),
+            emit("PRODUCT_DEFINITION_CONTEXT('part definition',#%d,'design')" % app)))
+        emit("SHAPE_DEFINITION_REPRESENTATION(#%d,#%d)" % (
+            emit("PRODUCT_DEFINITION_SHAPE('','',#%d)" % pd), rep))
+        return pd
+
+    def frame(o):
+        return emit("AXIS2_PLACEMENT_3D('',#%d,#%d,#%d)"
+                    % (emit(point(o)), emit(direction((0, 0, 1))), emit(direction((1, 0, 0)))))
+
+    items = [frame((0, 0, 0))] + [frame(o) for _, o in placements]
+    rootRep = emit("SHAPE_REPRESENTATION('root',(%s),#%d)" % (
+        ",".join("#%d" % i for i in items), _EmitContext(emit, "mm", 1e-3)))
+    rootPd = product("root", rootRep)
+    partRep, partOrigin, partPd = [], [], []
+    for name, unit, uncertainty, colour in parts:
+        origin = frame((0, 0, 0))
+        solid = _EmitBox(emit, point, direction, unitVector, (), 0.0, "",
+                         size=0.001 if unit == "m" else 1.0)
+        rep = emit("ADVANCED_BREP_SHAPE_REPRESENTATION('%s',(#%d,#%d),#%d)"
+                   % (name, origin, solid, _EmitContext(emit, unit, uncertainty)))
+        if colour is not None:
+            _EmitStyle(emit, solid, colour)
+        partRep.append(rep)
+        partOrigin.append(origin)
+        partPd.append(product(name, rep))
+    for k, (index, _) in enumerate(placements):
+        nauo = emit("NEXT_ASSEMBLY_USAGE_OCCURRENCE('NAUO%d','','',#%d,#%d,$)"
+                    % (k + 1, rootPd, partPd[index]))
+        idt = emit("ITEM_DEFINED_TRANSFORMATION('','',#%d,#%d)" % (partOrigin[index], items[k + 1]))
+        rr = emit("(REPRESENTATION_RELATIONSHIP('','',#%d,#%d)"
+                  "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#%d)"
+                  "SHAPE_REPRESENTATION_RELATIONSHIP())" % (partRep[index], rootRep, idt))
+        emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#%d,#%d)"
+             % (rr, emit("PRODUCT_DEFINITION_SHAPE('','',#%d)" % nauo)))
+    return _StepText(rows, "assembly.step")
 
 
 #: The cone _MakeConeStep writes: its base's radius and its apex's height.
@@ -757,8 +815,9 @@ class TestStepToUsdSolid(unittest.TestCase):
 
     def test_BodiesNamedAfterProducts(self):
         """A solid that is the only solid of a part is named after the part's
-        PRODUCT, made a valid prim name and unique. The box above, which no
-        part holds, keeps its own name."""
+        PRODUCT, made a valid prim name and unique: a name already taken gets
+        __2, which no product's name holds. The box above, which no part
+        holds, keeps its own name."""
         stepPath = os.path.join(self._dir, "parts.step")
         with open(stepPath, "w") as f:
             f.write(_MakeBoxStep(products=[
@@ -769,18 +828,22 @@ class TestStepToUsdSolid(unittest.TestCase):
         names = [p.GetParent().GetName() for p in stage.Traverse()
                  if p.IsA(UsdSolid.BrepArray)]
         self.assertEqual(
-            names, ["adapter_plate", "adapter_plate_1", "_2nd_jaw", "jaw_left"])
+            names, ["adapter_plate", "adapter_plate__2", "_2nd_jaw", "jaw_left"])
         self.assertTrue(all(Sdf.Path.IsValidIdentifier(n) for n in names))
         self.assertEqual(self._Brep().GetPrim().GetParent().GetName(), "Box")
 
-    def test_AssemblyPlacements(self):
-        """Each placement of an assembly's part lands where its chain of
+    def test_AssemblyTree(self):
+        """An assembly comes through as its product tree: rig holds arm and a
+        box, arm two boxes, each placement an Xform under its parent's with
+        its own placement, named after its product with its count among that
+        product's placements. Each box lands where its chain of
         NEXT_ASSEMBLY_USAGE_OCCURRENCEs puts it, whichever representation the
         writer names first: the child's item is mapped onto the parent's, and
-        a subassembly's placement carries down to its parts. A part placed
-        three times authors three bodies, once each. The same holds for
+        the arm's placement carries down to its boxes. The same holds for
         SolidWorks' layout, where a part's shape joins the representation
-        holding its solid through a SHAPE_REPRESENTATION_RELATIONSHIP."""
+        holding its solid through a SHAPE_REPRESENTATION_RELATIONSHIP. The box
+        is written once, under the class /World/Parts, and each placement
+        references it."""
         def axes(item):
             o, z, x = (Gf.Vec3d(*v) for v in item)
             z = z.GetNormalized()
@@ -797,32 +860,111 @@ class TestStepToUsdSolid(unittest.TestCase):
             return o + x * local[0] + y * local[1] + z * local[2]
 
         arm, inArm1, inArm2, direct = _ASSEMBLY
-        expected = {"arm___box": [place(arm, place(inArm1, v)) for v in _V],
-                    "arm___box_1": [place(arm, place(inArm2, v)) for v in _V],
-                    "box": [place(direct, v) for v in _V]}
+        expected = {"/World/rig/arm__1/box__1": [place(arm, place(inArm1, v)) for v in _V],
+                    "/World/rig/arm__1/box__2": [place(arm, place(inArm2, v)) for v in _V],
+                    "/World/rig/box__3": [place(direct, v) for v in _V]}
         for rep1IsParent, solidWorks in ((True, False), (False, False), (True, True)):
-            stepPath = os.path.join(self._dir, "assembly_%d%d.step" % (rep1IsParent, solidWorks))
-            with open(stepPath, "w") as f:
-                f.write(_MakeBoxStep(rep1IsParent=rep1IsParent, solidWorks=solidWorks))
-            usdPath = os.path.join(self._dir, "assembly_%d%d.usda" % (rep1IsParent, solidWorks))
-            stepToUsdSolid.convert(stepPath, usdPath, verbose=False)
-            stage = Usd.Stage.Open(usdPath)
+            label = "rep1IsParent=%s solidWorks=%s" % (rep1IsParent, solidWorks)
+            stage = self._Convert(_MakeBoxStep(rep1IsParent=rep1IsParent, solidWorks=solidWorks),
+                                  "assembly_%d%d" % (rep1IsParent, solidWorks))
             cache = UsdGeom.XformCache()
             got = {}
-            for prim in stage.Traverse():
-                if prim.IsA(UsdSolid.BrepArray):
-                    M = cache.GetLocalToWorldTransform(prim)
-                    got[prim.GetParent().GetName()] = [
-                        M.Transform(p) for p in
-                        prim.GetAttribute("brep:vertexPoint:point:position").Get()]
-            self.assertEqual(sorted(got), sorted(expected), "rep1IsParent=%s" % rep1IsParent)
-            # one body per placement: a duplicate would overwrite its twin in got
-            self.assertEqual(len([p for p in stage.Traverse() if p.IsA(UsdSolid.BrepArray)]),
-                             len(expected))
-            for name, points in expected.items():
-                self.assertEqual(len(got[name]), len(points))
-                worst = max(min((g - p).GetLength() for g in got[name]) for p in points)
-                self.assertLess(worst, 1e-9, "%s, rep1IsParent=%s" % (name, rep1IsParent))
+            for prim in self._Breps(stage):
+                M = cache.GetLocalToWorldTransform(prim)
+                got[prim.GetParent().GetPath().pathString] = [
+                    M.Transform(p) for p in
+                    prim.GetAttribute("brep:vertexPoint:point:position").Get()]
+            self.assertEqual(sorted(got), sorted(expected), label)
+            for path, points in expected.items():
+                self.assertEqual(len(got[path]), len(points))
+                worst = max(min((g - p).GetLength() for g in got[path]) for p in points)
+                self.assertLess(worst, 1e-9, "%s, %s" % (path, label))
+            # The arm's placement is on the arm, not composed into its boxes'.
+            local = UsdGeom.Xformable(stage.GetPrimAtPath("/World/rig/arm__1"))
+            self.assertLess((local.GetLocalTransformation().Transform(Gf.Vec3d(0, 0, 0))
+                             - place(arm, (0, 0, 0))).GetLength(), 1e-9, label)
+            # Written once: one BrepArray in the layer, which every placement references.
+            layer = stage.GetRootLayer()
+            specs = []
+            layer.Traverse("/", lambda p: specs.append(p.pathString) if p.IsPrimPath()
+                           and layer.GetPrimAtPath(p).typeName == "BrepArray" else None)
+            self.assertEqual(specs, ["/World/Parts/box/brep"], label)
+            self.assertTrue(stage.GetPrimAtPath("/World/Parts").IsAbstract())
+            for path in expected:
+                refs = stage.GetPrimAtPath(path).GetMetadata("references").GetAddedOrExplicitItems()
+                self.assertEqual([r.primPath for r in refs], [Sdf.Path("/World/Parts/box")])
+            self._AssertValid(stage)
+
+    def test_PlacementNamesNeverSpellAProduct(self):
+        """A placement is named after its product with its count among that
+        product's placements: PB13-23-M_5's second placement is
+        PB13_23_M_5__2, a name no product can have, so the product
+        PB13-23-M_5_1 placed once is PB13_23_M_5_1__1 beside it rather than
+        another PB13_23_M_5_1. customData keeps each placement's PRODUCT name
+        as written and its NEXT_ASSEMBLY_USAGE_OCCURRENCE, and each part its
+        colour as the file writes it."""
+        st = self._Convert(_MakeAssemblyStep(
+            [("PB13-23-M_5", "mm", 1e-3, (0.4, 0.2, 0.0)), ("PB13-23-M_5_1", "mm", 1e-3, None)],
+            [(0, (0, 0, 0)), (0, (20, 0, 0)), (1, (40, 0, 0))]), "product_names")
+        holders = [p.GetParent() for p in self._Breps(st)]
+        self.assertEqual([h.GetName() for h in holders],
+                         ["PB13_23_M_5__1", "PB13_23_M_5__2", "PB13_23_M_5_1__1"])
+        self.assertEqual([h.GetCustomDataByKey("stepToUsdSolid:product") for h in holders],
+                         ["PB13-23-M_5", "PB13-23-M_5", "PB13-23-M_5_1"])
+        self.assertEqual([h.GetCustomDataByKey("stepToUsdSolid:instance") for h in holders],
+                         ["NAUO1", "NAUO2", "NAUO3"])
+        self.assertEqual(sorted(p.GetName() for p in st.GetPrimAtPath("/World/Parts").GetAllChildren()),
+                         ["PB13_23_M_5", "PB13_23_M_5_1"])
+        self.assertEqual(holders[0].GetCustomDataByKey("stepToUsdSolid:colour"),
+                         Gf.Vec3d(0.4, 0.2, 0.0))
+        self.assertIsNone(holders[2].GetCustomDataByKey("stepToUsdSolid:colour"))
+        self._AssertValid(st)
+
+    def test_UnitsScaleEveryLength(self):
+        """meters_per_unit writes every length in that unit and labels the
+        stage with it: the inch box written in millimetres has each vertex,
+        its tolerance, its extent, its line edges' ranges and its planes'
+        windows 25.4 times as long, and the same topology."""
+        inchStage = self._Convert(_MakeBoxStep(unit="inch"), "units_inch")
+        inch = self._Brep(inchStage).GetPrim()
+        stage = self._Convert(_MakeBoxStep(unit="inch"), "units_mm", meters_per_unit=0.001)
+        self.assertEqual(UsdGeom.GetStageMetersPerUnit(stage), 0.001)
+        mm = self._Brep(stage).GetPrim()
+        get = lambda prim, name: list(prim.GetAttribute(name).Get())
+        for name in ("brep:vertexPoint:point:position", "brep:extent"):
+            for p, q in zip(get(inch, name), get(mm, name)):
+                self.assertLess((q - p * 25.4).GetLength(), 1e-9, name)
+        for name in ("brep:intersectTol3d", "edge:range"):
+            for p, q in zip(get(inch, name), get(mm, name)):
+                self.assertAlmostEqual(q, p * 25.4, delta=1e-9, msg=name)
+        for p, q in zip(get(inch, "face:range"), get(mm, "face:range")):
+            self.assertLess((q - p * 25.4).GetLength(), 1e-9)
+        for name in ("face:loopCount", "loop:edgeuseCount", "edgeuse:edgeIndex",
+                     "edge:vertexIndices", "brep:surface:plane:axis"):
+            self.assertEqual(get(inch, name), get(mm, name), name)
+        self._AssertValid(stage)
+
+    def test_EachPartInItsOwnContext(self):
+        """Each part is read in the context of the representation that holds
+        it: its tolerance is that context's uncertainty over 20, floored at
+        5e-4 mm, and its lengths are in that context's unit. A part in metres
+        placed in an assembly in millimetres keeps its size and lands where
+        the assembly's millimetres put it."""
+        st = self._Convert(_MakeAssemblyStep(
+            [("fine", "mm", 1e-3, None), ("coarse", "mm", 0.1, None), ("metric", "m", 2e-5, None)],
+            [(0, (0, 0, 0)), (1, (20, 0, 0)), (2, (40, 0, 0))]), "contexts")
+        self.assertEqual(UsdGeom.GetStageMetersPerUnit(st), 0.001)
+        tol = {p.GetParent().GetName(): p.GetAttribute("brep:intersectTol3d").Get()[0]
+               for p in self._Breps(st)}
+        self.assertAlmostEqual(tol["fine__1"], 5e-4, delta=1e-12)
+        self.assertAlmostEqual(tol["coarse__1"], 5e-3, delta=1e-12)
+        self.assertAlmostEqual(tol["metric__1"], 1e-3, delta=1e-12)
+        prim = st.GetPrimAtPath("/World/root/metric__1/brep")
+        M = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
+        xs = [M.Transform(p)[0] for p in prim.GetAttribute("brep:vertexPoint:point:position").Get()]
+        self.assertAlmostEqual(min(xs), 40.0, delta=1e-9)
+        self.assertAlmostEqual(max(xs), 40.0 + _S, delta=1e-9)
+        self._AssertValid(st)
 
     def test_VertexLoopVertexNumberedFirst(self):
         """A vertex no edge ends at, the apex a vertex loop closes a cone

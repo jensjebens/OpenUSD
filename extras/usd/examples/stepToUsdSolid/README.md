@@ -15,6 +15,7 @@ tessellator in the loop.
 ```
 python stepToUsdSolid.py part.step part.usdc
 python stepToUsdSolid.py assembly.step assembly.usda --up-axis Z
+python stepToUsdSolid.py assembly.step assembly.usdc --units mm
 ```
 
 Output format follows the extension: `.usda` for text, `.usdc` for a binary crate.
@@ -51,14 +52,31 @@ the file contains:
   function: NX's deep orange, 1, 0.4, 0, becomes 1, 0.133, 0. A face's style beats its
   solid's, so a body whose faces are all styled alike shows the faces' colour.
 
-The plane-angle unit (degrees vs radians), the length unit and the intersection
-tolerance are read from the file. The length unit is the one the context of the
-bodies' representations assigns, so a unit the file declares for something else
-(a density's metre) does not count; an inch or other `CONVERSION_BASED_UNIT` is
-read through its conversion factor. It becomes the stage's `metersPerUnit` unless
-`--meters-per-unit` is given. The tolerance is the file's `UNCERTAINTY_MEASURE`
-over 20, in the file's unit, with a bounding-box fallback; its floors are stated
-in millimetres and scaled to that unit.
+The plane-angle unit (degrees vs radians) is read from the file. Each body's length
+unit and tolerance are read from the context of the representation that holds it.
+The length unit is the one that context assigns, so a unit the file declares for
+something else (a density's metre) does not count; an inch or other
+`CONVERSION_BASED_UNIT` is read through its conversion factor. The tolerance is the
+context's `UNCERTAINTY_MEASURE` over 20, floored at 5e-4 mm. Parts declare their
+own: the 37 parts of the AmazingHand's right hand, exported by Onshape, declare
+1e-8, 2e-5, 1e-6 and 2.59e-5 m. A context that declares no uncertainty takes the
+file's, with a bounding-box fallback.
+
+Lengths are written in the unit of the first body's context, as the file writes
+them, and the stage's `metersPerUnit` names it. `--units mm`, or
+`--meters-per-unit 0.001`, writes them in millimetres: every length is scaled
+(vertices, curve and surface origins, radii and control points, the length
+parameters of edge ranges and face windows, extents, tolerances and the
+translations of placements) and `metersPerUnit` is set to match. The reader takes
+every decision in each body's own unit and scales the result, so a body has the
+same topology in any unit. A body whose context names another unit than the
+stage's is scaled to the stage's in every case, so a part in millimetres placed in
+an assembly in metres keeps its size.
+
+The unit matters to a healer. usd-brep 1.0.1's sets its thresholds in the file's
+unit: the right hand written in metres and healed comes out with tolerances up to
+3.83 mm (`R-Palm_Shell`), and written in millimetres up to 0.033 mm. An importer
+that heals passes `--units mm`.
 
 `brep:extent` bounds the geometry: the vertices, every NURBS control vertex, the
 rational poles of each circle and ellipse edge, and the box of each sphere and
@@ -66,29 +84,51 @@ torus face. It is loose where a face trims a larger surface.
 
 ## Scope
 
-An assembly comes through as one `Xform` per placement, with the transform composed
-down the `NEXT_ASSEMBLY_USAGE_OCCURRENCE` chains and the part's solids as `BrepArray`
-children. A placement maps the child's `ITEM_DEFINED_TRANSFORMATION` item onto the
-parent's. Writers disagree on which of a `REPRESENTATION_RELATIONSHIP`'s two
-representations is the parent's: Open CASCADE names the child's first, SolidWorks
-the parent's. The importer takes the parent from the occurrence itself, through the
-`SHAPE_DEFINITION_REPRESENTATION` that names each product definition's
-representation. Geometry stays in the part's own coordinate system, each placement
-authors its own copy of the part's `BrepArray`s, and an identity placement authors
-no transform. A part's bodies are every body its representations hold, pooled
-over the representations a plain `SHAPE_REPRESENTATION_RELATIONSHIP` joins; an
-occurrence is placed once. A body that no placement reaches, like every body of a
-file with no assembly structure, becomes a top-level prim in its own coordinates.
-When a part's bodies differ in colour, each `BrepArray` takes its own.
+An assembly comes through as its product tree. Each
+`NEXT_ASSEMBLY_USAGE_OCCURRENCE` becomes an `Xform` under its parent's that carries
+its own placement, the child's `ITEM_DEFINED_TRANSFORMATION` item mapped onto the
+parent's, so a subassembly's placement carries down to its parts. Writers disagree
+on which of a `REPRESENTATION_RELATIONSHIP`'s two representations is the parent's:
+Open CASCADE names the child's first, SolidWorks the parent's. The importer takes
+the parent from the occurrence itself, through the `SHAPE_DEFINITION_REPRESENTATION`
+that names each product definition's representation. An identity placement
+authors no transform, and an occurrence is placed once.
 
-A solid's prim is named after the STEP `PRODUCT` of the part it belongs to, so an
-assembly's parts keep their names (`adapter_plate`, `jaw_left`). Names become
-valid USD identifiers (ASCII letters, digits and underscores, no leading digit),
-and a repeated name gets `_1`, `_2`. A part with several bodies keeps the bodies'
-own names, since one product name cannot tell them apart; a body with no name
-is `body_<i>`. Each such body records its part in `customData`
-(`stepToUsdSolid:product`, the `PRODUCT` name as the file writes it), so a
-consumer can gather a part's bodies again.
+Each distinct part is written once. Its bodies, in the part's own coordinate
+system, are `BrepArray` children of an `Xform` under `/World/Parts`, a `class` prim,
+and every placement of the part references that `Xform` (an internal reference):
+the right hand's 294 placements reference 37 parts. A part's bodies are every body
+its representations hold, pooled over the representations a plain
+`SHAPE_REPRESENTATION_RELATIONSHIP` joins. usd-brep 1.0.1's `heal_file` heals each
+part once, and every placement shows the healed part.
+
+The placements are not instanceable: `UsdStage::Traverse` and usd-brep's
+`import_breps` do not descend into instances, so neither would find the bodies.
+`import_breps` does read prims under a `class`, so it returns each part once more,
+unplaced, beside its placements.
+
+A body that no placement reaches, like every body of a file with no assembly
+structure, becomes a top-level prim in its own coordinates. When a part's bodies
+differ in colour, each `BrepArray` takes its own.
+
+Prims are named after STEP `PRODUCT`s. Names become valid USD identifiers: ASCII
+letters, digits and single underscores, never a leading digit (`PB13-23-M_5_1`
+becomes `PB13_23_M_5_1`, `112__4_15` becomes `_112_4_15`). A placement is its
+product's name with `__<n>`, the n-th placement of that product in the file:
+`PB13_23_M_5__2` is the second placement of `PB13-23-M_5`, a name no product can
+have, so it cannot be mistaken for the product `PB13-23-M_5_1`, whose first
+placement is `PB13_23_M_5_1__1`. Placement names are unique across the stage, not
+only among siblings, because the viewers key a body by the name of the prim that
+holds it. A root, a part under `/World/Parts` and a body outside the assembly keep
+their product's name, and one that would repeat an earlier name gets `__2`, `__3`.
+A part with several bodies keeps the bodies' own names, since one product name
+cannot tell them apart; a body with no name is `body_<i>`.
+
+`customData` (`stepToUsdSolid`) keeps what the names cannot: on each `Xform`,
+`product`, the `PRODUCT` name as the file writes it; on a placement, `instance`, the
+occurrence's id, and `instanceName`, its name where that is not the product's; and
+beside each body colour, `colour`, the sRGB value the file writes. A placement
+composes its part's `colour`.
 
 This is a **reference / sample importer**, in the spirit of the Gaussian-splat
 `py3dgsPlyToUsd.py` sample under `extras/imaging/examples/hdParticleField`: enough to
@@ -100,14 +140,14 @@ importer.
 Two of the features above are conveniences. Either can be dropped without touching
 the B-rep path:
 
-- **Color** (`resolve_colors`, ~80 lines) reads `STYLED_ITEM` chains to author
+- **Color** (`resolve_colors`, ~90 lines) reads `STYLED_ITEM` chains to author
   `displayColor`. Color is not part of a boundary representation; it is here so
   converted assets are legible in a viewer.
-- **Assembly placement** (`assembly_placements` and its helpers, ~250 lines) composes
-  `NEXT_ASSEMBLY_USAGE_OCCURRENCE` transforms into `Xform` prims. Assembly structure is
-  a USD composition concern, not a `UsdSolid` one.
+- **Assembly structure** (`assembly_tree`, `_emit_tree` and their helpers, ~300 lines)
+  writes the `NEXT_ASSEMBLY_USAGE_OCCURRENCE` tree as nested `Xform` prims and each
+  part once. Assembly structure is a USD composition concern, not a `UsdSolid` one.
 
-Together they are about 330 lines. They are kept because they make the output usable
+Together they are about 400 lines. They are kept because they make the output usable
 on production CAD assemblies. A reviewer who wants this sample smaller should take
 these first, ahead of anything that reads geometry.
 
