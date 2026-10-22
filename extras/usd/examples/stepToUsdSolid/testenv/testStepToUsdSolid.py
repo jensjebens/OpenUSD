@@ -361,6 +361,104 @@ def _EmitAssembly(emit, point, direction, box, wcs, context, rep1IsParent, newCo
              % (rr, emit("PRODUCT_DEFINITION_SHAPE('','',#%d)" % nauo)))
 
 
+def _StepRows():
+    """The row list and the emit, point, direction and unit-vector helpers
+    the generators below write a STEP file's DATA section with."""
+    rows, state = [], {"n": 0}
+
+    def emit(text):
+        state["n"] += 1
+        rows.append("#%d=%s;" % (state["n"], text))
+        return state["n"]
+
+    def num(x):
+        return ("%.10f" % x).rstrip("0").rstrip(".") or "0."
+
+    def point(t):
+        return "CARTESIAN_POINT('',(%s,%s,%s))" % tuple(num(c) for c in t)
+
+    def direction(t):
+        return "DIRECTION('',(%s,%s,%s))" % tuple(num(c) for c in t)
+
+    def unitVector(a, b):
+        d = [b[k] - a[k] for k in range(3)]
+        m = sum(c * c for c in d) ** 0.5
+        return tuple(c / m for c in d)
+
+    return rows, emit, point, direction, unitVector
+
+
+def _StepText(rows, name):
+    return ("ISO-10303-21;\n"
+            "HEADER;\n"
+            "FILE_DESCRIPTION(('UsdSolid stepToUsdSolid test'),'2;1');\n"
+            "FILE_NAME('%s','2026-01-01T00:00:00',(''),(''),'','','');\n"
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 3 1 1 }'));\n"
+            "ENDSEC;\nDATA;\n%s\nENDSEC;\nEND-ISO-10303-21;\n"
+            % (name, "\n".join(rows)))
+
+
+#: A STEP length unit by name.
+_LENGTH_UNITS = {"mm": "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))",
+                 "m": "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))"}
+
+
+def _EmitContext(emit, unit, uncertainty):
+    """Emit a geometric representation context whose length unit is unit
+    ("mm" or "m") and whose length uncertainty is uncertainty, in that unit;
+    return its id."""
+    length = emit(_LENGTH_UNITS[unit])
+    angle = emit("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
+    solid = emit("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
+    unc = emit("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(%r),#%d,"
+               "'distance_accuracy_value','')" % (float(uncertainty), length))
+    return emit("(GEOMETRIC_REPRESENTATION_CONTEXT(3)"
+                "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#%d))"
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT((#%d,#%d,#%d))"
+                "REPRESENTATION_CONTEXT('',''))" % (unc, length, angle, solid))
+
+
+#: The cone _MakeConeStep writes: its base's radius and its apex's height.
+_CONE_R, _CONE_H = 5.0, 10.0
+
+
+def _MakeConeStep():
+    """Return a STEP file of a solid cone, as a string: radius _CONE_R at
+    z = 0 and its apex _CONE_H above. The base is a plane face bounded by the
+    rim circle; the side a conical face bounded by the rim and, at the apex,
+    by a VERTEX_LOOP, as a CAD system closes a cone to a point. The base comes
+    first, so a reader that numbers vertices as it meets them numbers the
+    apex last."""
+    rows, emit, point, direction, _ = _StepRows()
+
+    def frame(o, z):
+        return emit("AXIS2_PLACEMENT_3D('',#%d,#%d,#%d)"
+                    % (emit(point(o)), emit(direction(z)), emit(direction((1, 0, 0)))))
+
+    rim = emit("VERTEX_POINT('',#%d)" % emit(point((_CONE_R, 0, 0))))
+    apex = emit("VERTEX_POINT('',#%d)" % emit(point((0, 0, _CONE_H))))
+    circle = emit("CIRCLE('',#%d,%r)" % (frame((0, 0, 0), (0, 0, 1)), _CONE_R))
+    edge = emit("EDGE_CURVE('',#%d,#%d,#%d,.T.)" % (rim, rim, circle))
+
+    def loop(sense):
+        return emit("EDGE_LOOP('',(#%d))" % emit("ORIENTED_EDGE('',*,*,#%d,.%s.)" % (edge, sense)))
+
+    base = emit("ADVANCED_FACE('',(#%d),#%d,.T.)" % (
+        emit("FACE_OUTER_BOUND('',#%d,.T.)" % loop("F")),
+        emit("PLANE('',#%d)" % frame((0, 0, 0), (0, 0, -1)))))
+    # The cone's axis points down, so its radius shrinks upwards to the apex.
+    cone = emit("CONICAL_SURFACE('',#%d,%r,%r)" % (
+        frame((0, 0, 0), (0, 0, -1)), _CONE_R, math.atan(_CONE_R / _CONE_H)))
+    side = emit("ADVANCED_FACE('',(#%d,#%d),#%d,.T.)" % (
+        emit("FACE_OUTER_BOUND('',#%d,.T.)" % loop("T")),
+        emit("FACE_BOUND('',#%d,.T.)" % emit("VERTEX_LOOP('',#%d)" % apex)), cone))
+    solid = emit("MANIFOLD_SOLID_BREP('cone',#%d)"
+                 % emit("CLOSED_SHELL('',(#%d,#%d))" % (base, side)))
+    emit("ADVANCED_BREP_SHAPE_REPRESENTATION('cone',(#%d,#%d),#%d)"
+         % (frame((0, 0, 0), (0, 0, 1)), solid, _EmitContext(emit, "mm", 1e-3)))
+    return _StepText(rows, "cone.step")
+
+
 def _MakeSheetStep(sheets=1, product=None, oriented=False, uncertainty=1.e-3, withBox=False,
                    torusPatch=None):
     """Return an AP242 STEP file holding sheet bodies, as NAPA Designer exports
@@ -725,6 +823,21 @@ class TestStepToUsdSolid(unittest.TestCase):
                 self.assertEqual(len(got[name]), len(points))
                 worst = max(min((g - p).GetLength() for g in got[name]) for p in points)
                 self.assertLess(worst, 1e-9, "%s, rep1IsParent=%s" % (name, rep1IsParent))
+
+    def test_VertexLoopVertexNumberedFirst(self):
+        """A vertex no edge ends at, the apex a vertex loop closes a cone
+        face with, is numbered first. usd-brep's validator infers the vertex
+        count from edge:vertexIndices, as the largest index plus one (BA.295),
+        and the apex numbered last read as one vertex too many."""
+        stage = self._Convert(_MakeConeStep(), "cone")
+        prim = self._Brep(stage).GetPrim()
+        get = lambda name: list(prim.GetAttribute(name).Get())
+        self.assertEqual(max(max(e) for e in get("edge:vertexIndices")) + 1,
+                         len(get("vertex:pointType")))
+        apex = [v for n, v in zip(get("loop:edgeuseCount"), get("loop:vertexIndex")) if n == 0]
+        self.assertEqual(apex, [0])
+        self.assertLess((get("brep:vertexPoint:point:position")[0]
+                         - Gf.Vec3d(0, 0, _CONE_H)).GetLength(), 1e-12)
 
     def test_PlaneWindowHoldsItsCircle(self):
         """A plane face's window (face:range) holds its whole boundary, not

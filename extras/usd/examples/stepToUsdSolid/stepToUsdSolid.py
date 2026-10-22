@@ -1482,9 +1482,37 @@ def extract_brep(rd, cfg, solid_refs=None):
             # neighbour's.
             edgeuses[idx]["entry"] = "topEntry" if edgeuses[idx]["orient"] == "same" else "bottomEntry"
 
+    _vertices_off_edges_first(verts, edges, loops, loop_vidx)
     return dict(verts=verts, edges=edges, edgeuses=edgeuses, loops=loops, faces=faces,
                 brep_faces=brep_faces, sheet=sheet, by_edge=by_edge, loop_vidx=loop_vidx,
                 dropped_edges=dropped, seam_edges=seams, reversed_faces=reversed_faces)
+
+def _vertices_off_edges_first(verts, edges, loops, loop_vidx):
+    """Number first the vertices no edge ends at, in place, and return how
+    many there are.
+
+    A vertex loop's vertex is one: the apex of a cone face closed by a point,
+    as the AmazingHand's pan head screws close their Torx socket. It counts
+    among the B-rep's vertices, but usd-brep's validator infers that count
+    from edge:vertexIndices alone, as the highest index an edge uses plus one
+    (BA.295), so an apex numbered last reads as one vertex:pointType entry too
+    many: 55 for 54 on those screws. Numbered first, the inference holds and
+    nothing is dropped. Only vertex loops' loop:vertexIndex entries are
+    renumbered; an edge loop's is unused and stays 0."""
+    on_edge = set()
+    for e in edges:
+        on_edge.update(e["v"])
+    off = [i for i in range(len(verts)) if i not in on_edge]
+    if not off or off == list(range(len(off))):
+        return len(off)
+    order = off + [i for i in range(len(verts)) if i in on_edge]
+    new = {old: n for n, old in enumerate(order)}
+    verts[:] = [verts[i] for i in order]
+    for e in edges:
+        e["v"] = (new[e["v"][0]], new[e["v"][1]])
+    loop_vidx[:] = [new[v] if n == 0 else v for v, n in zip(loop_vidx, loops)]
+    return len(off)
+
 
 # ================================================================ cavity orientation
 # A cavity's walls are an ORIENTED_CLOSED_SHELL around a base CLOSED_SHELL.
