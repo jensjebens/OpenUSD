@@ -73,10 +73,10 @@ same topology in any unit. A body whose context names another unit than the
 stage's is scaled to the stage's in every case, so a part in millimetres placed in
 an assembly in metres keeps its size.
 
-The unit matters to a healer. usd-brep 1.0.1's sets its thresholds in the file's
-unit: the right hand written in metres and healed comes out with tolerances up to
-3.83 mm (`R-Palm_Shell`), and written in millimetres up to 0.033 mm. An importer
-that heals passes `--units mm`.
+The unit matters to healing: usd-brep 1.0.1's healer sets its thresholds in the
+file's unit. The right hand written in metres and healed comes out with tolerances
+up to 3.83 mm (`R-Palm_Shell`), and written in millimetres up to 0.033 mm. An
+importer that heals passes `--units mm`.
 
 `brep:extent` bounds the geometry: the vertices, every NURBS control vertex, the
 rational poles of each circle and ellipse edge, and the box of each sphere and
@@ -99,8 +99,8 @@ system, are `BrepArray` children of an `Xform` under `/World/Parts`, a `class` p
 and every placement of the part references that `Xform` (an internal reference):
 the right hand's 294 placements reference 37 parts. A part's bodies are every body
 its representations hold, pooled over the representations a plain
-`SHAPE_REPRESENTATION_RELATIONSHIP` joins. usd-brep 1.0.1's `heal_file` heals each
-part once, and every placement shows the healed part.
+`SHAPE_REPRESENTATION_RELATIONSHIP` joins. usd-brep's `heal_file` (1.0.0 and 1.0.1)
+heals each part once, and every placement shows the healed part.
 
 The placements are not instanceable: `UsdStage::Traverse` and usd-brep's
 `import_breps` do not descend into instances, so neither would find the bodies.
