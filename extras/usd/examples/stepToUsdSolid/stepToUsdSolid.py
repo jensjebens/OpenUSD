@@ -1852,6 +1852,7 @@ def extract_brep(rd, cfg, solid_refs=None):
                                        faces, cfg)
     seams = _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx,
                                   faces, cfg)
+    minted = _mint_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg)
     seated = _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg)
     # The seams were minted in STEP's winding, so reversed faces turn last.
     reversed_faces = _reverse_loops_of_reversed_faces(faces, loops, edgeuses)
@@ -1871,7 +1872,7 @@ def extract_brep(rd, cfg, solid_refs=None):
     _vertices_off_edges_first(verts, edges, loops, loop_vidx)
     return dict(verts=verts, edges=edges, edgeuses=edgeuses, loops=loops, faces=faces,
                 brep_faces=brep_faces, sheet=sheet, by_edge=by_edge, loop_vidx=loop_vidx,
-                dropped_edges=dropped, seam_edges=seams, seated_ranges=seated,
+                dropped_edges=dropped, seam_edges=seams + minted, seated_ranges=seated,
                 reversed_faces=reversed_faces)
 
 def _vertices_off_edges_first(verts, edges, loops, loop_vidx):
@@ -2301,10 +2302,12 @@ def _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
 
     Handles a face with two loops where at least one is a single closed rim.
     The seam is the surface's own ruling -- a straight line for a cylinder and
-    for a cone alike -- from that rim's vertex to where the other loop's chain
-    begins, and the joined loop runs round the rim, up the seam, round the other
-    loop, and back down it. Because the other loop is traversed from its own
-    first vertex, no rotation of its edgeuses is needed and nothing is split.
+    for a cone alike -- from that rim's vertex to a vertex of the other loop,
+    and the joined loop runs round the rim, up the seam, round the other loop
+    from that vertex, and back down it. The ruling becomes the end of the
+    face's window, so it may meet the other loop only at that vertex
+    (_isocurve_contacts); the loop's first vertex is taken if it can be, else
+    the first that can. A face with no such vertex is left to _mint_seams.
 
     A ruling only exists where both ends sit at the same angle about the axis.
     Where they do not, the rim's vertex is slid around its own circle to meet
@@ -2357,21 +2360,36 @@ def _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
 
         sg = face["geom"]
         z, x, o = vnorm(sg["axis"]), vnorm(sg["refDirection"]), sg["origin"]
+        ch = _Chart(face["stok"], sg, 0.5 * cfg.intersect_tol)
+        near = 0.25 * cfg.intersect_tol
         pick = None
         for ri in rims:
             oi = 1 - ri
             e_r = block[ri][2][0]["edge"]
             v_r = edges[e_r]["v"][0]
-            v_t = start_vertex(block[oi][2][0])
-            if v_t == v_r:
-                continue
-            off = abs((angle_about(verts[v_r], o, z, x)
-                       - angle_about(verts[v_t], o, z, x) + math.pi) % TWO - math.pi)
-            if off <= 1e-9:
-                pick = (ri, oi, e_r, v_r, v_t, False); break
-            if (edges[e_r]["ctok"] == "BrepCurve3dCircleAPI"
-                    and vuse[v_r] <= 1 and v_r not in pinned):
-                pick = (ri, oi, e_r, v_r, v_t, True); break
+            slidable = (edges[e_r]["ctok"] == "BrepCurve3dCircleAPI"
+                        and vuse[v_r] <= 1 and v_r not in pinned)
+            (_, other), = _seam_stations([block[oi]], verts, edges, ch)
+            # The ruling becomes the end of the face's window, so it may meet
+            # the other loop only at its end: the loop's first vertex if it
+            # can, else the first vertex of the loop that it can.
+            for st in other:
+                v_t = st[2]
+                if v_t is None or v_t == v_r:
+                    continue
+                off = abs((angle_about(verts[v_r], o, z, x)
+                           - angle_about(verts[v_t], o, z, x) + math.pi) % TWO - math.pi)
+                if off > 1e-9 and not slidable:
+                    continue
+                xs = (_isocurve_contacts([(oi, other)], 0, st[1][0], lambda c: c[2], lambda c: c[1],
+                                         lambda c: 1.0, near, cfg.intersect_tol)
+                      if st[1][0] is not None else None)
+                if xs is None or len(xs) != 1 or xs[0][2] != ("v", v_t):
+                    continue
+                pick = (ri, oi, e_r, v_r, v_t, off > 1e-9)
+                break
+            if pick is not None:
+                break
         if pick is None:
             keep(); continue
         ri, oi, e_r, v_r, v_t, slide = pick
@@ -2387,13 +2405,15 @@ def _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
 
         p0, p1 = verts[v_r], verts[v_t]
         length = math.dist(p0, p1)
-        if length <= cfg.edge_degen_tol:
+        if length <= COINCIDENT_TOL:
             keep(); continue
         seam = len(edges)
         edges.append(dict(v=(v_r, v_t), ctok="BrepCurve3dLineAPI",
                           geom=dict(origin=tuple(p0), direction=vnorm(vsub(p1, p0))),
                           rng=(0.0, length)))
         others = block[oi][2]
+        j = next(j for j, eu in enumerate(others) if start_vertex(eu) == v_t)
+        others = others[j:] + others[:j]
         out_eus.extend([block[ri][2][0], dict(edge=seam, orient="same")]
                        + others + [dict(edge=seam, orient="opposite")])
         out_loops.append(3 + len(others)); out_vidx.append(0)
@@ -2405,6 +2425,440 @@ def _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
     loop_vidx[:] = out_vidx
     edgeuses[:] = out_eus
     return seamed
+
+# ================================================================ seams for the remaining full turns
+def _face_blocks(faces, loops, loop_vidx, edgeuses):
+    """Each face's loops as (edgeuse count, vertex index, edgeuses)."""
+    out, li, eo = [], 0, 0
+    for face in faces:
+        block = []
+        for _ in range(face["loopCount"]):
+            n = loops[li]
+            block.append((n, loop_vidx[li], edgeuses[eo:eo + n]))
+            eo += n
+            li += 1
+        out.append(block)
+    return out
+
+def _set_face_blocks(blocks, faces, loops, loop_vidx, edgeuses):
+    loops[:], loop_vidx[:], edgeuses[:] = [], [], []
+    for face, block in zip(faces, blocks):
+        face["loopCount"] = len(block)
+        for n, vi, eus in block:
+            loops.append(n)
+            loop_vidx.append(vi)
+            edgeuses.extend(eus)
+
+def _edge_point_fn(edge, verts):
+    """The edge as a function of s in [0, 1], on the span _edge_curve_fn
+    uses; a line runs between its vertices."""
+    if edge["ctok"] == "BrepCurve3dLineAPI":
+        p, q = (verts[i] for i in edge["v"])
+        return lambda s: tuple(p[k] + (q[k] - p[k]) * s for k in range(3))
+    return _edge_curve_fn(edge, verts)
+
+def _edge_piece(edge, s0, s1, p0, p1):
+    """The (geometry, range) of the part of the edge between s0 and s1, whose
+    ends are the vertices p0 and p1."""
+    ctok, cg = edge["ctok"], edge["geom"]
+    if ctok == "BrepCurve3dLineAPI":
+        return dict(origin=tuple(p0), direction=vnorm(vsub(p1, p0))), (0.0, math.dist(p0, p1))
+    t0, t1 = edge["rng"]
+    if ctok in ("BrepCurve3dCircleAPI", "BrepCurve3dEllipseAPI"):
+        return cg, _primary_period(t0 + (t1 - t0) * s0, t0 + (t1 - t0) * s1)
+    kn, cps = cg["knots"], cg["controlVertices"]
+    a, b = max(t0, kn[cg["order"] - 1]), min(t1, kn[len(cps)])
+    ta, tb = a + (b - a) * s0, a + (b - a) * s1
+    piece = _trim_nurbs_curve(cg, ta, tb)
+    if piece is None:
+        return cg, (ta, tb)
+    piece["controlVertices"][0] = tuple(p0)
+    piece["controlVertices"][-1] = tuple(p1)
+    tk = piece["knots"]
+    return piece, (tk[cg["order"] - 1], tk[piece["vertexCount"]])
+
+def _split_edges(splits, verts, edges, blocks):
+    """Split each edge at the points splits names for it, in every loop that
+    uses it. splits: edge index -> [(s, point)]."""
+    pieces = {}
+    for ei, at in splits.items():
+        at = sorted(at)
+        keep = []
+        for s, p in at:
+            if not keep or s - keep[-1][0] > 1e-9:
+                keep.append((s, p))
+        e = edges[ei]
+        a, b = e["v"]
+        vs = [a]
+        for _, p in keep:
+            verts.append(tuple(p))
+            vs.append(len(verts) - 1)
+        vs.append(b)
+        ss = [0.0] + [s for s, _ in keep] + [1.0]
+        ids = []
+        for j in range(len(vs) - 1):
+            geom, rng = _edge_piece(e, ss[j], ss[j + 1], verts[vs[j]], verts[vs[j + 1]])
+            piece = dict(v=(vs[j], vs[j + 1]), ctok=e["ctok"], geom=geom, rng=rng)
+            if j == 0:
+                ids.append(ei)
+            else:
+                edges.append(piece)
+                ids.append(len(edges) - 1)
+            if j == 0:
+                first = piece
+        edges[ei] = first
+        pieces[ei] = ids
+    for block in blocks:
+        for li, (n, vi, eus) in enumerate(block):
+            if not n or not any(eu["edge"] in pieces for eu in eus):
+                continue
+            out = []
+            for eu in eus:
+                ids = pieces.get(eu["edge"])
+                if ids is None:
+                    out.append(eu)
+                else:
+                    out += [dict(edge=i, orient=eu["orient"])
+                            for i in (ids if eu["orient"] == "same" else ids[::-1])]
+            block[li] = (len(out), vi, out)
+
+def _seam_stations(block, verts, edges, ch, n_curve=32):
+    """Each loop of a face as a closed walk of stations, its vertices and
+    points along its edges: [point, (u, v, rho) on the chart ch, vertex or
+    None, (edge, s) of the edge the walk leaves by, (edge, s) of the edge
+    it arrives by], s in [0, 1] along the edge's own direction as
+    _edge_point_fn reads it; the two differ only at a vertex. A curved edge
+    is cut into n_curve pieces, so that a loop that turns back near a
+    vertex is seen to."""
+    rows = []
+    for li, (n, vi, eus) in enumerate(block):
+        if not n:
+            continue
+        st, prev = [], None
+        for eu in eus:
+            ei = eu["edge"]
+            e = edges[ei]
+            a, b = e["v"]
+            fn = _edge_point_fn(e, verts)
+            m = 10 if e["ctok"] == "BrepCurve3dLineAPI" else n_curve
+            if fn is None:
+                smp = _edge_interior_samples(e, verts)
+                m = len(smp) + 1
+            else:
+                smp = [fn(i / m) for i in range(1, m)]
+            seq = ([(verts[a], 0.0, a)] + [(p, (i + 1) / m, None) for i, p in enumerate(smp)]
+                   + [(verts[b], 1.0, b)])
+            if eu["orient"] != "same":
+                seq = seq[::-1]
+            p0, s0, v0 = seq[0]
+            st.append([p0, ch.uvr(p0), v0, (ei, s0), prev])
+            st += [[p, ch.uvr(p), None, (ei, s), (ei, s)] for p, s, _ in seq[1:-1]]
+            prev = (ei, seq[-1][1])
+        st[0][4] = prev
+        rows.append((li, st))
+    return rows
+
+def _wrap_pi(x):
+    return (x + math.pi) % _TWO_PI - math.pi
+
+def _isocurve_contacts(rows, k, theta, rad, wco, wlen, near, clear):
+    """Where the isocurve at angle theta of direction k meets the loops of
+    _seam_stations: a list of crossings (w, loop, at), w the place along the
+    isocurve and at ("v", vertex) or ("e", edge, s0, s1), the bracket of the
+    edge's parameter that holds the crossing.
+
+    rad(c) turns an angle off the isocurve into a distance, wlen(c) one
+    along it. A station within clear of the isocurve touches it; a run of
+    such stations is a crossing where the loop leaves on the other side,
+    at the run's vertex if one lies within near, and inside an edge if
+    none lies within clear. None where a loop touches the isocurve without
+    crossing it, runs along it, or crosses it within clear of a vertex: a
+    seam there would leave the face's edge on, or next to, the end of its
+    window."""
+    xs = []
+    for li, st in rows:
+        seq = []
+        for p, c, v, out, inn in st:
+            if c[k] is None:
+                continue
+            d = _wrap_pi(c[k] - theta)
+            off = abs(d) * rad(c)
+            seq.append((0.0 if off <= clear else d, off, p, c, v, out, inn))
+        nz = [j for j, x in enumerate(seq) if x[0] != 0.0]
+        if not nz:
+            return None
+        seq = seq[nz[0]:] + seq[:nz[0]]
+        M = len(seq)
+        j = 0
+        while j < M:
+            d0, _, _, c0, _, out0, _ = seq[j]
+            q, run = j + 1, []
+            while seq[q % M][0] == 0.0:
+                run.append(seq[q % M])
+                q += 1
+            d1, _, _, c1, _, _, inn1 = seq[q % M]
+            # The edge between the two stations, and its parameter at each.
+            pair = (out0[0], out0[1], inn1[1]) if out0[0] == inn1[0] else None
+            if run:
+                w0 = wco(run[0][3])
+                if (d0 < 0.0) == (d1 < 0.0) or any(abs(wco(r[3]) - w0) * wlen(r[3]) > 4.0 * clear
+                                                    for r in run):
+                    return None
+                at = [r for r in run if r[4] is not None and r[1] <= near]
+                if at:
+                    xs.append((w0, li, ("v", at[0][4])))
+                elif pair is None or any(r[4] is not None for r in run):
+                    return None
+                else:
+                    xs.append((w0, li, ("e",) + pair))
+            elif d0 * d1 < 0.0 and abs(d0 - d1) < math.pi:
+                if pair is None:
+                    return None
+                w0, w1 = wco(c0), wco(c1)
+                xs.append((w0 + (w1 - w0) * d0 / (d0 - d1), li, ("e",) + pair))
+            j = q
+    return xs
+
+def _plan_seam(face, block, verts, edges, tol):
+    """Where to mint the seam of a full-turn face that has none: a dict, or
+    None when the face has its seams or no seam fits.
+
+    A band, two loops that each wind once round the direction, is joined
+    along an isocurve between them; a cap, one winding loop round the pole
+    of a sphere or the apex of a cone, is joined to its pole. The isocurve
+    becomes the end of the face's window, so it has to meet the face's loops
+    only at the seam's ends: once on each loop of a band, once on a cap's
+    loop, and nowhere else, neither touching a loop nor running along an
+    edge (_isocurve_contacts). It is tried at the angle of each vertex of
+    the winding loops, so that an end is a vertex the file already has, and
+    then in the middle of the widest gaps between the angles of all the
+    face's vertices. Where an end falls inside an edge, the plan names the
+    split, which has to lie at least twice the tolerance from the edge's
+    vertices; the plan with the fewest splits wins."""
+    stok = face["stok"]
+    if stok not in _PERIODIC_SURFACES or not any(n for n, _, _ in block):
+        return None
+    torus = stok == "BrepSurfaceTorusAPI"
+    # The first estimate of the window (face_range) names every full turn.
+    if not any(hi - lo >= _TWO_PI - PAD_MIN for lo, hi in face["rng"][:2 if torus else 1]):
+        return None
+    sg = face["geom"]
+    ch = _Chart(stok, sg, 0.5 * tol)
+    uses = Counter(eu["edge"] for _, _, eus in block for eu in eus)
+    # A seam's end may sit off its isocurve by the quarter of the tolerance
+    # the geometry validator allows a vertex.
+    near = 0.25 * tol
+    rows = _seam_stations(block, verts, edges, ch)
+
+    for k in ((0, 1) if torus else (0,)):
+        rad = (lambda c: c[2]) if k == 0 else (lambda c: ch.r)
+        # Already seamed in this direction: an edge used twice at one angle.
+        seamed = False
+        for ei in (e for e, c in uses.items() if c > 1):
+            cs = [(x[1][k], rad(x[1])) for _, st in rows for x in st
+                  if x[1][k] is not None and ei in (x[3][0], x[4][0])]
+            if cs and max(abs(_wrap_pi(c - cs[0][0])) * r for c, r in cs) <= tol:
+                seamed = True
+                break
+        if seamed:
+            continue
+        W = {}
+        for li, st in rows:
+            cs = [x[1][k] for x in st if x[1][k] is not None]
+            W[li] = sum(_wrap_pi(b - a) for a, b in zip(cs, cs[1:] + cs[:1]))
+        winding = [li for li, w in W.items() if abs(w) > math.pi]
+        if not winding:
+            continue
+        pole = None
+        if len(winding) == 1:
+            if stok == "BrepSurfaceSphereAPI" and k == 0:
+                side = _sphere_pole_claim([W[winding[0]]], face["sense"])
+                if not side:
+                    return None
+                c, z, R = sg["center"], vnorm(sg["axis"]), sg["radius"]
+                pole = (side * _HALF_PI, tuple(c[j] + side * R * z[j] for j in range(3)))
+            elif stok == "BrepSurfaceConeAPI" and k == 0:
+                t = math.tan(sg["semiAngle"])
+                if abs(t) <= DEGENERATE_TOL:
+                    return None
+                h = -sg["radius"] / t
+                o, z = sg["origin"], vnorm(sg["axis"])
+                pole = (h, tuple(o[j] + h * z[j] for j in range(3)))
+            else:
+                return None
+            # An existing vertex loop at the pole is the seam's end.
+            pv = [vi for n, vi, _ in block if not n and math.dist(verts[vi], pole[1]) <= tol]
+            pole = pole + (pv[0] if pv else None,)
+        elif len(winding) != 2:
+            return None
+        # The other coordinate, read on the face's own window where it is
+        # periodic, and the length of a step along it.
+        if torus:
+            every = [x[1][1 - k] for _, st in rows for x in st if x[1][1 - k] is not None]
+            lo, hi = _wrap_span(every)
+            base = hi + 0.5 * (_TWO_PI - (hi - lo)) - _TWO_PI
+            wco = lambda c: None if c[1 - k] is None else base + (c[1 - k] - base) % _TWO_PI
+            wlen = (lambda c: ch.r) if k == 0 else (lambda c: c[2])
+        else:
+            wco = lambda c: c[1]
+            wlen = (lambda c: sg["radius"]) if stok == "BrepSurfaceSphereAPI" else (lambda c: 1.0)
+        cands = [x[1][k] for li, st in rows if li in winding for x in st
+                 if x[2] is not None and x[1][k] is not None]
+        angs = sorted({x[1][k] % _TWO_PI for _, st in rows for x in st
+                       if x[2] is not None and x[1][k] is not None})
+        if angs:
+            gaps = sorted((((b - a) % _TWO_PI) or _TWO_PI, a) for a, b in zip(angs, angs[1:] + angs[:1]))
+            cands += [a + 0.5 * g for g, a in gaps[::-1][:6]]
+
+        def split_at(x, theta):
+            """The split a crossing inside an edge needs, or None if it falls
+            within twice the tolerance of the edge's vertices."""
+            _, ei, s0, s1 = x[2]
+            fn = _edge_point_fn(edges[ei], verts)
+            if fn is None:
+                return None
+            g = lambda s: _wrap_pi(ch.uvr(fn(s))[k] - theta)
+            lo_s, hi_s = s0, s1
+            glo = g(lo_s)
+            for _ in range(60):
+                mid = 0.5 * (lo_s + hi_s)
+                gm = g(mid)
+                if (gm < 0.0) == (glo < 0.0):
+                    lo_s, glo = mid, gm
+                else:
+                    hi_s = mid
+            s = 0.5 * (lo_s + hi_s)
+            p = fn(s)
+            if min(math.dist(p, verts[v]) for v in edges[ei]["v"]) < 2.0 * tol:
+                return None
+            return (ei, s, p)
+
+        best, seen = None, set()
+        for theta in cands:
+            key = round(theta % _TWO_PI, 12)
+            if key in seen:
+                continue
+            seen.add(key)
+            xs = _isocurve_contacts(rows, k, theta, rad, wco, wlen, near, tol)
+            if xs is None:
+                continue
+            if pole is None:
+                if len(xs) != 2 or {x[1] for x in xs} != set(winding):
+                    continue
+                plan = tuple(xs)
+            else:
+                if len(xs) != 1:
+                    continue
+                plan = (xs[0], None)
+            splits = [split_at(x, theta) for x in plan if x is not None and x[2][0] == "e"]
+            if None in splits:
+                continue
+            if best is None or len(splits) < len(best[2]):
+                best = (theta, plan, splits)
+            if not splits:
+                break
+        if best is None:
+            return None
+        theta, (ea, eb), splits = best
+        return dict(k=k, theta=theta, a=ea, b=eb, pole=pole, splits=splits, wco=wco)
+    return None
+
+def _mint_seams(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
+    """Mint a seam edge on each full-turn face that still has none, and return
+    how many faces were given one.
+
+    _synthesize_rim_seams joins a cylinder or cone face's two loops where one
+    is a single rim. The rest -- torus elbows and bands, sphere and cone caps,
+    cylinder and cone bands whose rims are shared or split -- keep their loops
+    apart, and BGT lowers such a face to a patch whose end the loops cross.
+    Each is joined here along an isocurve of its surface: a ruling of a
+    cylinder or cone, a meridian of a sphere, a meridian or parallel of a
+    torus. A band's two loops are joined to each other, a cap's loop to its
+    pole or apex, whose vertex loop, if any, gives the seam's end. Where
+    _plan_seam puts an end inside an edge, the edge is split in every face
+    that uses it, and the faces are planned again, up to three times. The
+    joined loop comes first."""
+    tol = cfg.intersect_tol
+    blocks = _face_blocks(faces, loops, loop_vidx, edgeuses)
+    plans = []
+    for it in range(3):
+        plans, splits = [], {}
+        for fi, face in enumerate(faces):
+            plan = _plan_seam(face, blocks[fi], verts, edges, tol)
+            if plan is None:
+                continue
+            if plan["splits"]:
+                for ei, s, p in plan["splits"]:
+                    splits.setdefault(ei, []).append((s, p))
+            else:
+                plans.append((fi, plan))
+        if not splits or it == 2:
+            break
+        _split_edges(splits, verts, edges, blocks)
+    minted = 0
+    for fi, plan in plans:
+        face, block = faces[fi], blocks[fi]
+        sg, stok, k = face["geom"], face["stok"], plan["k"]
+        ch = _Chart(stok, sg, 0.5 * tol)
+        la, (_, va) = plan["a"][1], plan["a"][2]
+        if plan["pole"] is None:
+            lb, (_, vb) = plan["b"][1], plan["b"][2]
+            wa, wb = plan["a"][0], plan["b"][0]
+        else:
+            lb = None
+            vb = plan["pole"][2]
+            if vb is None:
+                verts.append(plan["pole"][1])
+                vb = len(verts) - 1
+            wa, wb = plan["a"][0], plan["pole"][0]
+        pa, pb = verts[va], verts[vb]
+        if math.dist(pa, pb) <= COINCIDENT_TOL:
+            continue
+        theta = plan["theta"]
+        z = ch.z
+        rh = tuple(math.cos(theta) * ch.x[j] + math.sin(theta) * ch.y[j] for j in range(3))
+        if stok in ("BrepSurfaceCylinderAPI", "BrepSurfaceConeAPI"):
+            ctok, flip = "BrepCurve3dLineAPI", False
+            geom, rng = dict(origin=tuple(pa), direction=vnorm(vsub(pb, pa))), (0.0, math.dist(pa, pb))
+        else:
+            ctok = "BrepCurve3dCircleAPI"
+            if stok == "BrepSurfaceSphereAPI":
+                geom = dict(center=tuple(sg["center"]), axis=vcross(rh, z), refDirection=rh,
+                            radius=sg["radius"])
+            elif k == 0:
+                o = sg["origin"]
+                geom = dict(center=tuple(o[j] + ch.R * rh[j] for j in range(3)), axis=vcross(rh, z),
+                            refDirection=rh, radius=ch.r)
+            else:
+                o = sg["origin"]
+                geom = dict(center=tuple(o[j] + ch.r * math.sin(theta) * z[j] for j in range(3)),
+                            axis=z, refDirection=ch.x, radius=ch.R + ch.r * math.cos(theta))
+            flip = wb < wa
+            rng = _primary_period(*((wb, wa) if flip else (wa, wb)))
+        seam = len(edges)
+        edges.append(dict(v=(vb, va) if flip else (va, vb), ctok=ctok, geom=geom, rng=rng))
+        go = dict(edge=seam, orient="opposite" if flip else "same")
+        back = dict(edge=seam, orient="same" if flip else "opposite")
+
+        def from_vertex(eus, v):
+            for j, eu in enumerate(eus):
+                a, b = edges[eu["edge"]]["v"]
+                if (a if eu["orient"] == "same" else b) == v:
+                    return eus[j:] + eus[:j]
+            return None
+
+        ra = from_vertex(block[la][2], va)
+        rb = from_vertex(block[lb][2], vb) if lb is not None else []
+        if ra is None or rb is None:
+            edges.pop()
+            continue
+        joined = ra + [go] + rb + [back]
+        rest = [lp for li, lp in enumerate(block)
+                if li != la and li != lb and not (lp[0] == 0 and lp[1] == vb)]
+        blocks[fi] = [(len(joined), 0, joined)] + rest
+        minted += 1
+    _set_face_blocks(blocks, faces, loops, loop_vidx, edgeuses)
+    return minted
 
 def self_check(b):
     errs = []

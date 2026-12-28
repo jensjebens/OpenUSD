@@ -966,20 +966,46 @@ class TestStepToUsdSolid(unittest.TestCase):
         self.assertAlmostEqual(max(xs), 40.0 + _S, delta=1e-9)
         self._AssertValid(st)
 
-    def test_VertexLoopVertexNumberedFirst(self):
-        """A vertex no edge ends at, the apex a vertex loop closes a cone
-        face with, is numbered first. usd-brep's validator infers the vertex
-        count from edge:vertexIndices, as the largest index plus one (BA.295),
-        and the apex numbered last read as one vertex too many."""
+    def test_VertexOffEdgesNumberedFirst(self):
+        """A vertex no edge ends at, the vertex of a vertex loop, is numbered
+        first. usd-brep's validator infers the vertex count from
+        edge:vertexIndices, as the largest index plus one (BA.295), and such
+        a vertex numbered last read as one vertex too many."""
+        S = stepToUsdSolid
+        verts = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 5.0)]
+        edges = [dict(v=(0, 1)), dict(v=(1, 0))]
+        loops, loop_vidx = [2, 0], [0, 2]
+        self.assertEqual(S._vertices_off_edges_first(verts, edges, loops, loop_vidx), 1)
+        self.assertEqual(verts[0], (0.0, 0.0, 5.0))
+        self.assertEqual([e["v"] for e in edges], [(1, 2), (2, 1)])
+        self.assertEqual(loop_vidx, [0, 0])
+
+    def test_ConeCapSeamedAtItsApex(self):
+        """A cone face that STEP closes with a vertex loop at its apex gets a
+        seam, a ruling from the apex to the rim's vertex that the face's one
+        loop uses twice: the end of a full turn's window, where BGT lets the
+        loop reach it. The apex becomes the seam's vertex, no vertex loop is
+        left, and every usdSolid validator passes."""
         stage = self._Convert(_MakeConeStep(), "cone")
         prim = self._Brep(stage).GetPrim()
         get = lambda name: list(prim.GetAttribute(name).Get())
+        self.assertNotIn(0, get("loop:edgeuseCount"))
         self.assertEqual(max(max(e) for e in get("edge:vertexIndices")) + 1,
                          len(get("vertex:pointType")))
-        apex = [v for n, v in zip(get("loop:edgeuseCount"), get("loop:vertexIndex")) if n == 0]
-        self.assertEqual(apex, [0])
-        self.assertLess((get("brep:vertexPoint:point:position")[0]
-                         - Gf.Vec3d(0, 0, _CONE_H)).GetLength(), 1e-12)
+        types, counts = get("face:surfaceType"), get("loop:edgeuseCount")
+        cone = types.index("BrepSurfaceConeAPI")
+        self.assertEqual(get("face:loopCount")[cone], 1)
+        first = sum(counts[:sum(get("face:loopCount")[:cone])])
+        uses = get("edgeuse:edgeIndex")[first:first + counts[sum(get("face:loopCount")[:cone])]]
+        seam = [e for e in set(uses) if uses.count(e) == 2]
+        self.assertEqual(len(seam), 1)
+        pos = get("brep:vertexPoint:point:position")
+        ends = [pos[v] for v in get("edge:vertexIndices")[seam[0]]]
+        self.assertTrue(any((p - Gf.Vec3d(0, 0, _CONE_H)).GetLength() < 1e-12 for p in ends))
+        errors = UsdValidation.ValidationContext(_SolidValidators()).Validate(stage)
+        self.assertEqual(
+            [], list(errors),
+            "\n".join("%s: %s" % (e.GetName(), e.GetMessage()) for e in errors))
 
     def test_PlaneWindowHoldsItsCircle(self):
         """A plane face's window (face:range) holds its whole boundary, not
@@ -1074,6 +1100,47 @@ class TestStepToUsdSolid(unittest.TestCase):
         (ulo, uhi), (vlo, vhi) = faces[0]["rng"]
         for got, want in ((ulo, 0.0), (uhi, math.pi / 2), (vlo, 0.0), (vhi, math.pi / 2)):
             self.assertAlmostEqual(got, want, delta=1e-12)
+
+    def test_TorusElbowSeamedAlongAParallel(self):
+        """A quarter elbow of a torus, bounded by two circles round the tube,
+        winds once round the tube and gets a seam along a parallel. The two
+        circles' vertices sit at different angles round the tube, so the
+        seam starts at one of them and the other circle is split where the
+        parallel meets it, the only place the parallel meets that loop."""
+        S = stepToUsdSolid
+        R, r = 10.0, 2.0
+
+        def tube(center, axis, ref, t0):
+            return dict(ctok="BrepCurve3dCircleAPI", rng=(t0, t0 + 2 * math.pi),
+                        geom=dict(center=center, axis=axis, refDirection=ref, radius=r))
+
+        verts = [(R + r, 0.0, 0.0), (0.0, R, r)]       # v = 0 at u = 0, v = pi/2 at u = pi/2
+        edges = [dict(v=(0, 0), **tube((R, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.0)),
+                 dict(v=(1, 1), **tube((0.0, R, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), math.pi / 2))]
+        edgeuses = [dict(edge=0, orient="same"), dict(edge=1, orient="opposite")]
+        loops, loop_vidx = [1, 1], [0, 0]
+        faces = [dict(loopCount=2, stok="BrepSurfaceTorusAPI", sense=True,
+                      rng=((0.0, math.pi / 2), (0.0, 2 * math.pi)),
+                      geom=dict(origin=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0),
+                                refDirection=(1.0, 0.0, 0.0), majorRadius=R, minorRadius=r))]
+        minted = S._mint_seams(verts, edges, edgeuses, loops, loop_vidx, faces,
+                               S.Config(intersect_tol=1e-3))
+        self.assertEqual(minted, 1)
+        self.assertEqual(faces[0]["loopCount"], 1)
+        self.assertEqual(loops, [len(edgeuses)])
+        self.assertEqual(len(edges), 4)        # the two circles, one split piece, the seam
+        used = [eu["edge"] for eu in edgeuses]
+        seam = [e for e in set(used) if used.count(e) == 2]
+        self.assertEqual(len(seam), 1)
+        g = edges[seam[0]]["geom"]
+        self.assertEqual(edges[seam[0]]["ctok"], "BrepCurve3dCircleAPI")
+        self.assertAlmostEqual(abs(g["axis"][2]), 1.0, delta=1e-12)
+        # The parallel runs at the angle of one circle's vertex, on the torus.
+        theta = math.atan2(g["center"][2], g["radius"] - R)
+        self.assertTrue(min(abs(theta), abs(theta - math.pi / 2)) < 1e-9)
+        for v in edges[seam[0]]["v"]:
+            p = verts[v]
+            self.assertAlmostEqual(math.hypot(math.hypot(p[0], p[1]) - R, p[2]), r, delta=1e-9)
 
     def test_SliverKeepsAWindow(self):
         """A face that spans no angle -- a sliver between two rulings at the

@@ -219,26 +219,41 @@ cavity against them. Planes, cylinders, cones, spheres, tori and flat NURBS face
 integrate exactly from their boundaries. A cavity with a curved NURBS face is
 read the ISO way. All 50 cavities in the robot export are written the ISO way.
 
-**Seam edges are synthesised for cylinders and cones.** UsdSolid rule 5.iv
-requires a face to have a single outer loop carrying a seam edge; STEP does not,
-and exports a full revolution as a face that closes on itself with its boundary
-split across two loops. Where one of those loops is a single closed rim, the
-importer mints the surface's own ruling from that rim's vertex to where the
-other loop's chain begins and joins the two into one loop -- round the rim, up
-the seam, round the other loop, and back down it. The other loop is traversed
-from its own first vertex, so nothing is rotated and no edge is split.
+**Seam edges are synthesised.** UsdSolid rule 5.iv requires a face to have a
+single outer loop carrying a seam edge; STEP does not, and exports a full
+revolution as a face that closes on itself with its boundary split across two
+loops. BGT and SMLib's tessellator need the seam as well: BGT lets a loop reach
+the end of a full turn's window only along a seam edge.
 
-A ruling only exists where both ends sit at the same angle about the axis.
-Where they do not, the rim's vertex is slid around its own circle to meet the
-other, which re-parameterizes the circle without changing its shape. That is
-available only while the vertex belongs to no other edge and no earlier seam
+Two passes mint seams. The first takes a cylinder or cone face with two loops
+where one is a single closed rim: it mints the surface's own ruling from the
+rim's vertex to a vertex of the other loop and joins the two into one loop --
+round the rim, up the seam, round the other loop from that vertex, and back
+down it. A ruling only exists where both ends sit at the same angle about the
+axis. Where they do not, the rim's vertex is slid around its own circle to meet
+the other, which re-parameterizes the circle without changing its shape. That
+is available only while the vertex belongs to no other edge and no earlier seam
 ends on it, since two coaxial faces can share one rim.
 
-Spheres and tori are left alone. A sphere face here always contains a pole, so
-its seam is a meridian running to a vertex the file does not yet carry; a torus
-needs its seam at v = 0 on the tube, the same fixed parameter origin behind the
-open question on BA.765. On the robot export this authors 1,114 seams and takes
-BA.761 from 2,041 findings to 927, of which 812 are tori and 52 are spheres.
+The second pass takes every other full turn: torus elbows and bands, sphere and
+cone caps, and cylinder and cone bands whose rims are shared or split, or whose
+other loop has no vertex the first pass can use. It joins a band's two loops
+along an isocurve of the surface -- a ruling of a cylinder or cone, a meridian
+of a sphere, a meridian or parallel of a torus -- and a cap's loop to its pole
+or apex, where the seam replaces the vertex loop, if there is one. It tries the
+angle of each vertex of the loops it joins, then the middle of the widest gaps
+between the angles of the face's vertices. Where an end of the seam falls
+inside an edge, the edge is split there, in every face that uses it.
+
+In both passes the seam becomes the end of the face's window, so the isocurve
+may meet the face's loops only at the seam's two ends: it must not touch a
+loop, run along an edge, or cross a loop within the tolerance of a vertex, and
+a split lies at least twice the tolerance from the edge's vertices. On the robot
+export the first pass authors 1,112 seams and the second 893. Three
+kinds of face get none: a sphere face whose loop passes through the pole, a
+face with a slit (an edge the face uses twice that does not run from one rim to
+the other), and a torus face whose single loop wraps round the tube without
+winding round it.
 
 ## Requirements
 
