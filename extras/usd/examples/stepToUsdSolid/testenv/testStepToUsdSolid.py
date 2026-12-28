@@ -1000,6 +1000,81 @@ class TestStepToUsdSolid(unittest.TestCase):
         self.assertLessEqual(max(ulo, vlo), -r)
         self.assertGreaterEqual(min(uhi, vhi), r)
 
+    @staticmethod
+    def _CylinderBand(theta, r=5.0, h=10.0):
+        """A full-turn cylinder face as extract_brep holds it before its radial
+        chains are built: two rim circles joined by a seam ruling at angle
+        theta, in one loop."""
+        c, s = math.cos(theta), math.sin(theta)
+        verts = [(r * c, r * s, 0.0), (r * c, r * s, h)]
+
+        def circle(z, v):
+            return dict(v=(v, v), ctok="BrepCurve3dCircleAPI", rng=(theta, theta + 2 * math.pi),
+                        geom=dict(center=(0.0, 0.0, z), axis=(0.0, 0.0, 1.0),
+                                  refDirection=(1.0, 0.0, 0.0), radius=r))
+
+        edges = [circle(0.0, 0),
+                 dict(v=(0, 1), ctok="BrepCurve3dLineAPI", rng=(0.0, h),
+                      geom=dict(origin=verts[0], direction=(0.0, 0.0, 1.0))),
+                 circle(h, 1)]
+        edgeuses = [dict(edge=0, orient="same"), dict(edge=1, orient="same"),
+                    dict(edge=2, orient="opposite"), dict(edge=1, orient="opposite")]
+        faces = [dict(loopCount=1, stok="BrepSurfaceCylinderAPI", sense=True,
+                      rng=((0.0, 2 * math.pi), (0.0, h)),
+                      geom=dict(origin=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0),
+                                refDirection=(1.0, 0.0, 0.0), radius=r))]
+        return verts, edges, edgeuses, [4], [0], faces
+
+    def test_FullTurnStartsAtItsSeam(self):
+        """A full turn's window (face:range) has its ends at the seam edge,
+        the one place where BGT lets a loop reach the end of the patch it
+        lowers the face to. A seam at a positive angle ends the window, which
+        keeps it at or below 2 pi. SMLib's importer converts each end to
+        degrees separately and reads [0.012 - 2 pi, 0.012] as
+        360.00000000000006 degrees wide, which it rejects, so the end moves
+        down until the width is 360; the height is the rims' and no more."""
+        S = stepToUsdSolid
+        theta = 0.012
+        self.assertGreater(S._smlib_degrees(theta) - S._smlib_degrees(theta - 2 * math.pi), 360.0)
+        verts, edges, edgeuses, loops, lvidx, faces = self._CylinderBand(theta)
+        seated = S._settle_face_ranges(verts, edges, edgeuses, loops, lvidx, faces,
+                                       S.Config(intersect_tol=1e-3))
+        self.assertEqual(seated, 1)
+        (ulo, uhi), (vlo, vhi) = faces[0]["rng"]
+        self.assertEqual(ulo, theta - 2 * math.pi)
+        self.assertAlmostEqual(uhi, theta, delta=1e-12)
+        self.assertLessEqual(S._smlib_degrees(uhi) - S._smlib_degrees(ulo), 360.0)
+        self.assertAlmostEqual(vlo, 0.0, delta=1e-12)
+        self.assertAlmostEqual(vhi, 10.0, delta=1e-12)
+
+    def test_PartialWindowIsTight(self):
+        """A partial face's window is the interval its loops span, with no
+        margin: an octant of a sphere, bounded by an arc of the equator and two
+        meridians that meet at the pole, spans a quarter turn, from the
+        equator to the pole. The pole, where the angle about the axis means
+        nothing, does not widen the window to a full turn."""
+        S = stepToUsdSolid
+        r = 2.0
+
+        def arc(a, b, axis, ref):
+            return dict(v=(a, b), ctok="BrepCurve3dCircleAPI", rng=(0.0, math.pi / 2),
+                        geom=dict(center=(0.0, 0.0, 0.0), axis=axis, refDirection=ref, radius=r))
+
+        verts = [(r, 0.0, 0.0), (0.0, r, 0.0), (0.0, 0.0, r)]
+        edges = [arc(0, 1, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),     # the equator
+                 arc(1, 2, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),     # the meridian at u = pi/2
+                 arc(0, 2, (0.0, -1.0, 0.0), (1.0, 0.0, 0.0))]    # the meridian at u = 0
+        edgeuses = [dict(edge=0, orient="same"), dict(edge=1, orient="same"),
+                    dict(edge=2, orient="opposite")]
+        faces = [dict(loopCount=1, stok="BrepSurfaceSphereAPI", sense=True,
+                      rng=((0.0, 2 * math.pi), (-math.pi / 2, math.pi / 2)),
+                      geom=dict(center=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0),
+                                refDirection=(1.0, 0.0, 0.0), radius=r))]
+        S._settle_face_ranges(verts, edges, edgeuses, [3], [0], faces, S.Config(intersect_tol=1e-3))
+        (ulo, uhi), (vlo, vhi) = faces[0]["rng"]
+        for got, want in ((ulo, 0.0), (uhi, math.pi / 2), (vlo, 0.0), (vhi, math.pi / 2)):
+            self.assertAlmostEqual(got, want, delta=1e-12)
+
     def test_SheetBody(self):
         """A sheet body, as NAPA Designer exports a plate, converts: a
         SHELL_BASED_SURFACE_MODEL of one OPEN_SHELL becomes one region, the

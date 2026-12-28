@@ -1105,14 +1105,19 @@ def rebase_periodic_u(stok, sg, rng):
     span = uhi - ulo
     if span >= _TWO_PI - PERIOD_TOL:
         return sg, rng                      # full period: nothing to rebase
+    return _turn_frame(sg, ulo), ((0.0, span), v)
+
+def _turn_frame(sg, a):
+    """A copy of surface sg with its refDirection turned by angle a about its
+    axis, so that angle a of sg is angle 0 of the copy."""
     z = vnorm(sg["axis"])
     x = vnorm(sg["refDirection"])
     x = vnorm(vsub(x, tuple(vdot(x, z) * z[k] for k in range(3))))
     y = vcross(z, x)
-    c, sn = math.cos(ulo), math.sin(ulo)
+    c, sn = math.cos(a), math.sin(a)
     sg = dict(sg)
     sg["refDirection"] = vnorm(tuple(c * x[k] + sn * y[k] for k in range(3)))
-    return sg, ((0.0, span), v)
+    return sg
 
 def face_range(stok, sg, fverts, loop_pts=None, sense=True):
     """The face's UV window (face:range). An analytic face's window is taken from
@@ -1209,6 +1214,334 @@ def face_range(stok, sg, fverts, loop_pts=None, sense=True):
         else: vlo, vhi = _pad_angular(vlo, vhi)
         return ((ulo, uhi), (vlo, vhi))
     return _base_face_range(stok, sg, fverts)
+
+# ================================================================ face:range on the final loops
+_PERIODIC_SURFACES = ("BrepSurfaceCylinderAPI", "BrepSurfaceConeAPI",
+                      "BrepSurfaceSphereAPI", "BrepSurfaceTorusAPI")
+_RAD2DEG = 180.0 / math.pi
+_GOLDEN = (math.sqrt(5.0) - 1.0) / 2.0
+
+def _smlib_degrees(r):
+    """A range end in degrees, as SMLib's importer converts it: r * 180/pi,
+    snapped to a multiple of 90 within 1e-9 (SmuConvert)."""
+    d = r * _RAD2DEG
+    for q in range(-4, 5):
+        if abs(d - 90.0 * q) <= 1e-9:
+            return 90.0 * q
+    return d
+
+def _full_turn(theta):
+    """The full-turn window whose ends sit at angle theta.
+
+    It starts at theta, or ends there when theta is positive, so that both
+    ends lie in [-2*pi, 2*pi] and the end is at most 2*pi: the geometry
+    validator fails a u-range that ends past 360 degrees. SMLib's importer
+    converts each end to degrees separately, and the width of [s, s + 2*pi]
+    can then round to 360.00000000000006, which it rejects; the end moves down
+    by units in the last place until the width is 360 at most. BGT still
+    reads such a window as a full turn, within 1e-12 of 2*pi."""
+    if abs(theta) <= 1e-12:
+        theta = 0.0
+    lo = theta - _TWO_PI if theta > 0.0 else theta
+    hi = lo + _TWO_PI
+    while _smlib_degrees(hi) - _smlib_degrees(lo) > 360.0:
+        hi = math.nextafter(hi, -math.inf)
+    return lo, hi
+
+def _edge_curve_fn(edge, verts):
+    """The edge's curve as a function of s in [0, 1], over the span that
+    _edge_interior_samples samples (sample i of n at s = i / (n + 1)); None
+    for a line, whose coordinates on a cylinder or cone reach their extremes
+    at its ends, and for a curve with no evaluator."""
+    ctok, cg = edge["ctok"], edge["geom"]
+    t0, t1 = edge["rng"]
+    if ctok == "BrepCurve3dLineAPI" or not (math.isfinite(t0) and math.isfinite(t1) and t1 > t0):
+        return None
+    if ctok in ("BrepCurve3dCircleAPI", "BrepCurve3dEllipseAPI"):
+        c = cg["center"]
+        z = vnorm(cg["axis"])
+        x = vnorm(cg["refDirection"])
+        y = vcross(z, x)
+        rx, ry = ((cg["radius"], cg["radius"]) if ctok == "BrepCurve3dCircleAPI"
+                  else (cg["xRadius"], cg["yRadius"]))
+        def at(s):
+            t = t0 + (t1 - t0) * s
+            ct, st = math.cos(t), math.sin(t)
+            return tuple(c[k] + rx * ct * x[k] + ry * st * y[k] for k in range(3))
+        return at
+    if cg.get("nurb"):
+        kn, cps = cg["knots"], cg["controlVertices"]
+        a, b = max(t0, kn[cg["order"] - 1]), min(t1, kn[len(cps)])
+        if not (b > a):
+            return None
+        return lambda s: _deboor_rational(cg["order"], kn, cps, cg["weights"], a + (b - a) * s)[0]
+    return None
+
+class _Chart:
+    """The (u, v) of a point on a cylinder, cone, sphere or torus face, read
+    through the surface's frame: u the angle about the axis, v the height
+    along it (cylinder, cone), the latitude (sphere) or the angle round the
+    tube (torus). u is None within axis_tol of the axis, where it means
+    nothing: the apex of a cone and the poles of a sphere."""
+    def __init__(self, stok, sg, axis_tol):
+        self.stok = stok
+        self.o = sg["center"] if stok == "BrepSurfaceSphereAPI" else sg["origin"]
+        z = vnorm(sg["axis"])
+        x = vnorm(sg["refDirection"])
+        x = vnorm(vsub(x, tuple(vdot(x, z) * z[k] for k in range(3))))
+        self.x, self.y, self.z = x, vcross(z, x), z
+        self.R = sg.get("majorRadius", 0.0)
+        self.r = sg.get("minorRadius", 0.0)
+        self.axis_tol = axis_tol
+
+    def uvr(self, p):
+        """(u, v, distance from the axis) of p."""
+        d = vsub(p, self.o)
+        X, Y, Z = vdot(d, self.x), vdot(d, self.y), vdot(d, self.z)
+        rho = math.hypot(X, Y)
+        u = math.atan2(Y, X) if rho > self.axis_tol else None
+        if self.stok == "BrepSurfaceSphereAPI":
+            v = math.atan2(Z, rho)
+        elif self.stok == "BrepSurfaceTorusAPI":
+            v = math.atan2(Z, rho - self.R)
+        else:
+            v = Z
+        return u, v, rho
+
+def _golden_max(g, a, b, iters=48):
+    """The largest value of g on [a, b] that a golden-section search finds,
+    or None where g has no value."""
+    c, d = b - _GOLDEN * (b - a), a + _GOLDEN * (b - a)
+    gc, gd = g(c), g(d)
+    for _ in range(iters):
+        if gc is None or gd is None:
+            return None
+        if gc > gd:
+            b, d, gd = d, c, gc
+            c = b - _GOLDEN * (b - a)
+            gc = g(c)
+        else:
+            a, c, gc = c, d, gd
+            d = a + _GOLDEN * (b - a)
+            gd = g(d)
+    if gc is None or gd is None:
+        return None
+    return max(gc, gd)
+
+def _coord_window(chains, coord, periodic):
+    """The tight interval [lo, hi] of coordinate coord over a face's boundary,
+    or None when no point has one.
+
+    chains holds each edge's points -- its start vertex, its interior samples
+    and its end vertex, at s = i / (n + 1) -- with its curve function. The
+    window holds the vertices and the curve, whose ends can sit off them by
+    the file's gap. A curve reaches an extreme between two samples by up to
+    its sagitta, so where an edge's extreme is near the window's end, a
+    golden-section search along the curve on either side of its extreme
+    sample finds the extreme itself. A periodic coordinate is read on the
+    period that leaves its largest gap outside the window."""
+    vals = [[coord(p) for p in pts] for pts, _ in chains]
+    every = [c for vs in vals for c in vs if c is not None]
+    if not every:
+        return None
+    if periodic:
+        lo, hi = _wrap_span(every)
+        base = hi + 0.5 * (_TWO_PI - (hi - lo)) - _TWO_PI
+        norm = lambda c: base + (c - base) % _TWO_PI
+    else:
+        lo, hi = min(every), max(every)
+        norm = lambda c: c
+    margin = 0.05 * (hi - lo) + 1e-9
+    LO, HI = math.inf, -math.inf
+    for (pts, fn), vs in zip(chains, vals):
+        ns = [None if c is None else norm(c) for c in vs]
+        have = [c for c in ns if c is not None]
+        if have:
+            LO, HI = min(LO, min(have)), max(HI, max(have))
+        if fn is None or len(ns) < 2:
+            continue
+        m = len(ns) - 1
+        cv = list(ns)
+        for k, s in ((0, 0.0), (m, 1.0)):
+            c = coord(fn(s))
+            cv[k] = None if c is None else norm(c)
+        def g(s, fn=fn):
+            c = coord(fn(s))
+            return None if c is None else norm(c)
+        for sgn, bound in ((1.0, hi), (-1.0, lo)):
+            i = max((k for k in range(m + 1) if cv[k] is not None), key=lambda k: sgn * cv[k],
+                    default=None)
+            if i is None or sgn * cv[i] < sgn * bound - margin:
+                continue
+            best = _golden_max(lambda s: (lambda c: None if c is None else sgn * c)(g(s)),
+                               max(0, i - 1) / m, min(m, i + 1) / m)
+            best = sgn * cv[i] if best is None else max(best, sgn * cv[i])
+            if sgn > 0:
+                HI = max(HI, best)
+            else:
+                LO = min(LO, -best)
+    return LO, HI
+
+def _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
+    """Settle the face:range of every cylinder, cone, sphere and torus face on
+    its final loops, and return how many full turns sit on a seam edge.
+
+    BGT, the GPU tessellator, turns the face into a patch over exactly this
+    box, so each loop has to lie inside it and may reach the box's edge in a
+    full-turn direction only along a seam edge. A full turn therefore starts
+    at the seam: at the angle of an edge the face uses twice at one constant
+    angle, or, on a cone or sphere cap closed by a vertex loop, at the vertex
+    of its single rim edge, where BGT mints the seam itself. A full turn with
+    neither keeps [0, 2*pi]. A partial direction, and the height or latitude,
+    gets the tight interval that holds the loops: padding past the boundary
+    widens the patch past a cap's rim. A cone's height stops at its apex and a
+    sphere's latitude at its poles, and a sphere face whose loop winds round
+    a pole reaches it. A partial u-window outside [0, 2*pi] turns the
+    surface's refDirection to its start, as rebase_periodic_u does; a torus's
+    v-window, which has no frame to turn, moves by 2*pi into [-2*pi, 2*pi]."""
+    tol = cfg.intersect_tol
+    cache = {}
+
+    def chain(ei):
+        if ei not in cache:
+            e = edges[ei]
+            s, t = e["v"]
+            cache[ei] = ([verts[s]] + _edge_interior_samples(e, verts) + [verts[t]],
+                         _edge_curve_fn(e, verts))
+        return cache[ei]
+
+    seated = 0
+    li = eo = 0
+    for face in faces:
+        block = []
+        for _ in range(face["loopCount"]):
+            n = loops[li]
+            block.append((n, loop_vidx[li], edgeuses[eo:eo + n]))
+            eo += n
+            li += 1
+        stok = face["stok"]
+        if stok not in _PERIODIC_SURFACES or not any(n for n, _, _ in block):
+            continue
+        sg = face["geom"]
+        ch = _Chart(stok, sg, 0.5 * tol)
+        chains = [chain(eu["edge"]) for _, _, eus in block for eu in eus]
+        chains += [([verts[vi]], None) for n, vi, _ in block if not n]
+        uses = Counter(eu["edge"] for _, _, eus in block for eu in eus)
+        twice = sorted(ei for ei, k in uses.items() if k > 1)
+        torus = stok == "BrepSurfaceTorusAPI"
+        # The boundary in pieces: each loop cut at the edges the face uses
+        # twice. A piece that winds round the axis makes the face a full turn.
+        # A whole loop does not show it once a seam joins two rims, for the
+        # rims then wind against each other and cancel.
+        pieces = []
+        for n, vi, eus in block:
+            if not n:
+                continue
+            cut = [k for k, eu in enumerate(eus) if uses[eu["edge"]] > 1]
+            order = eus[cut[-1] + 1:] + eus[:cut[-1] + 1] if cut else eus
+            run = []
+            for eu in order + [None]:
+                if eu is None or uses[eu["edge"]] > 1:
+                    if run:
+                        pieces.append(run)
+                    run = []
+                    continue
+                seg = chain(eu["edge"])[0]
+                run += seg if eu["orient"] == "same" else seg[::-1]
+
+        def windings(k):
+            out = []
+            for pts in pieces:
+                W, prev = 0.0, None
+                for p in pts:
+                    c = ch.uvr(p)[k]
+                    if c is None:
+                        continue
+                    if prev is not None:
+                        W += (c - prev + math.pi) % _TWO_PI - math.pi
+                    prev = c
+                out.append(W)
+            return out
+
+        def seam_angle(k):
+            # An edge used twice at one constant angle, within the tolerance
+            # measured along the circle it would otherwise cut across.
+            for ei in twice:
+                cs = []
+                for p in chain(ei)[0]:
+                    u, v, rho = ch.uvr(p)
+                    c, rad = (u, rho) if k == 0 else (v, ch.r)
+                    if c is not None:
+                        cs.append((c, rad))
+                if not cs:
+                    continue
+                c0 = cs[0][0]
+                devs = [(c - c0 + math.pi) % _TWO_PI - math.pi for c, _ in cs]
+                if max(abs(d) * rad for d, (_, rad) in zip(devs, cs)) <= tol:
+                    return c0 + sum(devs) / len(devs)
+            return None
+
+        def cap_rim_angle(k):
+            # A cap closed by a vertex loop round one single-edge rim: BGT
+            # seams it from the pole to the rim's vertex, at the window's start.
+            edged = [eus for n, _, eus in block if n]
+            if k != 0 or len(edged) != 1 or len(edged[0]) != 1 or all(n for n, _, _ in block):
+                return None
+            a, b = edges[edged[0][0]["edge"]]["v"]
+            return ch.uvr(verts[a])[0] if a == b else None
+
+        rng = [None, None]
+        Wu = windings(0)
+        dirs = [0, 1] if torus else [0]
+        for k in dirs:
+            W = Wu if k == 0 else windings(1)
+            if any(abs(w) > math.pi for w in W):
+                theta = seam_angle(k)
+                if theta is None:
+                    theta = cap_rim_angle(k)
+                if theta is None:
+                    rng[k] = (0.0, _TWO_PI)
+                else:
+                    rng[k] = _full_turn(theta)
+                    seated += 1
+                continue
+            win = _coord_window(chains, (lambda p, k=k: ch.uvr(p)[k]), True)
+            if win is None:
+                rng[k] = face["rng"][k]
+                continue
+            lo, hi = win
+            if lo >= _TWO_PI - PERIOD_TOL:
+                lo, hi = lo - _TWO_PI, hi - _TWO_PI
+            # Rounding past an end of the period is not worth turning the frame.
+            if -1e-9 <= lo < 0.0:
+                lo = 0.0
+            if _TWO_PI < hi <= _TWO_PI + 1e-9:
+                hi = _TWO_PI
+            if k == 0 and (lo < 0.0 or hi > _TWO_PI):
+                sg = face["geom"] = _turn_frame(sg, lo)
+                lo, hi = 0.0, hi - lo
+            elif hi > _TWO_PI:
+                lo, hi = lo - _TWO_PI, hi - _TWO_PI
+            rng[k] = (lo, hi)
+        if not torus:
+            vlo, vhi = _coord_window(chains, lambda p: ch.uvr(p)[1], False)
+            if stok == "BrepSurfaceSphereAPI":
+                pole = _sphere_pole_claim(Wu, face["sense"])
+                if pole > 0 or vhi > _HALF_PI - 1e-9:
+                    vhi = _HALF_PI
+                if pole < 0 or vlo < -_HALF_PI + 1e-9:
+                    vlo = -_HALF_PI
+            elif stok == "BrepSurfaceConeAPI":
+                t = math.tan(sg["semiAngle"])
+                if abs(t) > DEGENERATE_TOL:
+                    apex = -sg["radius"] / t
+                    if t > 0.0 and vlo < apex + tol:
+                        vlo = apex
+                    elif t < 0.0 and vhi > apex - tol:
+                        vhi = apex
+            rng[1] = (vlo, vhi)
+        face["rng"] = (rng[0], rng[1])
+    return seated
 
 # ================================================================ boundary-edge sampling (H2b)
 def _edge_interior_samples(edge, verts, n_nurb=9):
@@ -1509,6 +1842,7 @@ def extract_brep(rd, cfg, solid_refs=None):
                                        faces, cfg)
     seams = _synthesize_rim_seams(verts, edges, edgeuses, loops, loop_vidx,
                                   faces, cfg)
+    seated = _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg)
     # The seams were minted in STEP's winding, so reversed faces turn last.
     reversed_faces = _reverse_loops_of_reversed_faces(faces, loops, edgeuses)
 
@@ -1527,7 +1861,8 @@ def extract_brep(rd, cfg, solid_refs=None):
     _vertices_off_edges_first(verts, edges, loops, loop_vidx)
     return dict(verts=verts, edges=edges, edgeuses=edgeuses, loops=loops, faces=faces,
                 brep_faces=brep_faces, sheet=sheet, by_edge=by_edge, loop_vidx=loop_vidx,
-                dropped_edges=dropped, seam_edges=seams, reversed_faces=reversed_faces)
+                dropped_edges=dropped, seam_edges=seams, seated_ranges=seated,
+                reversed_faces=reversed_faces)
 
 def _vertices_off_edges_first(verts, edges, loops, loop_vidx):
     """Number first the vertices no edge ends at, in place, and return how

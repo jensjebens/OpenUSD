@@ -43,9 +43,23 @@ the file contains:
   radial next. The proposal exempts such shells from the closed-solid rule. A
   surface model's shells are sheets whether open or closed, and an
   `ORIENTED_OPEN_SHELL` is read through to its base shell.
-- **Face UV windows** (`face:range`): an analytic face's is derived from its
-  trimming edges; a NURBS face, including a lowered swept surface, takes its
-  surface's knot domain.
+- **Face UV windows** (`face:range`): a NURBS face, including a lowered swept
+  surface, takes its surface's knot domain, and a plane's window holds its
+  trimming edges with a margin. A cylinder, cone, sphere or torus face's window
+  is settled once its loops are final, because BGT, the GPU tessellator, lowers
+  the face to a patch over exactly this window and lets a loop reach the
+  window's end in a full-turn direction only along a seam edge. A full turn
+  therefore has its ends at its seam, an edge the face uses twice at one angle,
+  or, on a cone or sphere cap closed by a vertex loop round a single rim edge,
+  at the rim's vertex, where BGT mints the seam itself. A seam at a positive
+  angle ends the window, so no window ends past 2π, which the geometry validator
+  fails. SMLib's importer converts each end to degrees separately, and the width
+  of [s - 2π, s] can come out as 360.00000000000006°, which it rejects, so the
+  end moves down by units in the last place until the width is 360°. Every other
+  direction gets the interval its loops span and nothing more, found on the edge
+  curves themselves; a margin past a cap's rim would put the patch's edge off
+  the rim. The angle about the axis is not read within half the tolerance of the
+  axis, at a cone's apex or a sphere's pole, where it means nothing.
 - **Colors** — per-body and per-face `displayColor` read from STEP styled items.
   A STEP colour is the sRGB value the CAD system displays, and Open CASCADE reads it
   so too; `displayColor` is linear, so each component is decoded with sRGB's transfer
