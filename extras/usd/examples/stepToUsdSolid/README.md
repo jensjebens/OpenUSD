@@ -58,8 +58,11 @@ the file contains:
   end moves down by units in the last place until the width is 360°. Every other
   direction gets the interval its loops span and nothing more, found on the edge
   curves themselves; a margin past a cap's rim would put the patch's edge off
-  the rim. The angle about the axis is not read within half the tolerance of the
-  axis, at a cone's apex or a sphere's pole, where it means nothing.
+  the rim. An interval narrower than 1e-4, such as the angle of a sliver
+  between two rulings at one angle, is widened to 1e-4 about its middle, as
+  usd-brep requires Umax > Umin and BGT a span above zero. The angle about the
+  axis is not read within half the tolerance of the axis, at a cone's apex or a
+  sphere's pole, where it means nothing.
 - **Colors** — per-body and per-face `displayColor` read from STEP styled items.
   A STEP colour is the sRGB value the CAD system displays, and Open CASCADE reads it
   so too; `displayColor` is linear, so each component is decoded with sRGB's transfer

@@ -1075,6 +1075,30 @@ class TestStepToUsdSolid(unittest.TestCase):
         for got, want in ((ulo, 0.0), (uhi, math.pi / 2), (vlo, 0.0), (vhi, math.pi / 2)):
             self.assertAlmostEqual(got, want, delta=1e-12)
 
+    def test_SliverKeepsAWindow(self):
+        """A face that spans no angle -- a sliver between two rulings at the
+        same angle -- still gets a window PAD_MIN wide about that angle:
+        usd-brep requires Umax > Umin (BA.155) and BGT a span above zero."""
+        S = stepToUsdSolid
+        r, h, theta = 5.0, 10.0, 1.0
+        p0 = (r * math.cos(theta), r * math.sin(theta), 0.0)
+        p1 = (p0[0], p0[1], h)
+        up = dict(origin=p0, direction=(0.0, 0.0, 1.0))
+        edges = [dict(v=(0, 1), ctok="BrepCurve3dLineAPI", rng=(0.0, h), geom=up),
+                 dict(v=(0, 1), ctok="BrepCurve3dLineAPI", rng=(0.0, h), geom=dict(up))]
+        edgeuses = [dict(edge=0, orient="same"), dict(edge=1, orient="opposite")]
+        faces = [dict(loopCount=1, stok="BrepSurfaceCylinderAPI", sense=True,
+                      rng=((0.0, 2 * math.pi), (0.0, h)),
+                      geom=dict(origin=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0),
+                                refDirection=(1.0, 0.0, 0.0), radius=r))]
+        S._settle_face_ranges([p0, p1], edges, edgeuses, [2], [0], faces,
+                              S.Config(intersect_tol=1e-3))
+        (ulo, uhi), (vlo, vhi) = faces[0]["rng"]
+        self.assertAlmostEqual(uhi - ulo, S.PAD_MIN, delta=1e-12)
+        self.assertAlmostEqual(0.5 * (ulo + uhi), theta, delta=1e-12)
+        self.assertAlmostEqual(vlo, 0.0, delta=1e-12)
+        self.assertAlmostEqual(vhi, h, delta=1e-12)
+
     def test_SheetBody(self):
         """A sheet body, as NAPA Designer exports a plate, converts: a
         SHELL_BASED_SURFACE_MODEL of one OPEN_SHELL becomes one region, the

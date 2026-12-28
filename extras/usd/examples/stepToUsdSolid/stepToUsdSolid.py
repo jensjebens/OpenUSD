@@ -1382,6 +1382,16 @@ def _coord_window(chains, coord, periodic):
                 LO = min(LO, -best)
     return LO, HI
 
+def _keep_width(lo, hi):
+    """lo, hi widened about their middle to at least PAD_MIN. A face that
+    spans no angle or height at all -- a sliver between two rulings at one
+    angle, which an NX robot export has 54 of -- still needs a window with
+    Umax > Umin (BA.155), and BGT a span above zero."""
+    if hi - lo >= PAD_MIN:
+        return lo, hi
+    mid = 0.5 * (lo + hi)
+    return mid - 0.5 * PAD_MIN, mid + 0.5 * PAD_MIN
+
 def _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
     """Settle the face:range of every cylinder, cone, sphere and torus face on
     its final loops, and return how many full turns sit on a seam edge.
@@ -1509,7 +1519,7 @@ def _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
             if win is None:
                 rng[k] = face["rng"][k]
                 continue
-            lo, hi = win
+            lo, hi = _keep_width(*win)
             if lo >= _TWO_PI - PERIOD_TOL:
                 lo, hi = lo - _TWO_PI, hi - _TWO_PI
             # Rounding past an end of the period is not worth turning the frame.
@@ -1524,7 +1534,7 @@ def _settle_face_ranges(verts, edges, edgeuses, loops, loop_vidx, faces, cfg):
                 lo, hi = lo - _TWO_PI, hi - _TWO_PI
             rng[k] = (lo, hi)
         if not torus:
-            vlo, vhi = _coord_window(chains, lambda p: ch.uvr(p)[1], False)
+            vlo, vhi = _keep_width(*_coord_window(chains, lambda p: ch.uvr(p)[1], False))
             if stok == "BrepSurfaceSphereAPI":
                 pole = _sphere_pole_claim(Wu, face["sense"])
                 if pole > 0 or vhi > _HALF_PI - 1e-9:
