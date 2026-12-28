@@ -174,16 +174,16 @@ STEP and UsdSolid do not accept the same B-reps, so a translator has to convert
 between the two rule sets rather than copy topology across. Four differences show
 up on almost any production CAD file.
 
-**Sub-tolerance edges are removed.** UsdSolid rule 7.ii forbids an edge whose
-curve fits inside a sphere of radius `brep:intersectTol3d`. A tolerant modeller
-emits one wherever its own topology has an edge, including where the two ends
-have already closed to within the file's declared tolerance -- an NX export of an
-industrial robot carries 149. The importer welds the two vertices to their centroid,
-drops the edge from its loops, and re-fits the adjacent line edges through the
-moved vertex. Adjacent circles and NURBS curves keep their geometry, so an
-endpoint that was already close to the tolerance limit can cross it after the
-weld; re-solving their parameter ranges is healing proper and belongs in a
-healer, not here.
+**Every edge is kept.** A tolerant modeller emits an edge wherever its own
+topology has one, including where the two ends have already closed to within
+the file's declared tolerance -- an NX export of an industrial robot carries 149 edges
+that fit inside a sphere of radius `brep:intersectTol3d`, which the proposal's
+rule 7.ii forbids. The importer keeps each of them, with its two vertices where
+the file puts them. Welding the two vertices into one moves each by half the
+edge's length, up to 0.0047 mm on the robot export, and left 13 faces bounded by two
+edges between the same two vertices: slivers that the geometry validator and
+BGT reject. The usdSolid validator reports an edge kept this way as degenerate
+(`DegenerateEdge`, proposal rule 381) while it is shorter than the tolerance.
 
 **The outer loop is put first.** The proposal's rule 424 makes a face's first
 loop its outer loop. STEP names that loop with `FACE_OUTER_BOUND`, which is

@@ -480,6 +480,32 @@ def _MakeAssemblyStep(parts, placements):
 _CONE_R, _CONE_H = 5.0, 10.0
 
 
+def _MakeShortEdgeSheetStep():
+    """Return a STEP file of one planar sheet in millimetres, accuracy 0.1 mm:
+    a 3 x 2 rectangle whose left side has a vertex 0.002 mm below its top
+    corner, so that its boundary has an edge shorter than the 0.005 mm the
+    converter derives from that accuracy."""
+    rows, emit, point, direction, unitVector = _StepRows()
+    V = [(0, 0, 0), (3, 0, 0), (3, 2, 0), (0, 2, 0), (0, 1.998, 0)]
+    pts = [emit(point(v)) for v in V]
+    vtx = [emit("VERTEX_POINT('',#%d)" % p) for p in pts]
+    oriented = []
+    for e in range(len(V)):
+        a, b = V[e], V[(e + 1) % len(V)]
+        m = sum((b[i] - a[i]) ** 2 for i in range(3)) ** 0.5
+        vec = emit("VECTOR('',#%d,%r)" % (emit(direction(unitVector(a, b))), float(m)))
+        line = emit("LINE('',#%d,#%d)" % (pts[e], vec))
+        curve = emit("EDGE_CURVE('',#%d,#%d,#%d,.T.)" % (vtx[e], vtx[(e + 1) % len(V)], line))
+        oriented.append(emit("ORIENTED_EDGE('',*,*,#%d,.T.)" % curve))
+    loop = emit("EDGE_LOOP('',(%s))" % ",".join("#%d" % e for e in oriented))
+    plane = emit("PLANE('',#%d)" % emit("AXIS2_PLACEMENT_3D('',#%d,#%d,#%d)" % (
+        emit(point(V[0])), emit(direction((0, 0, 1))), emit(direction((1, 0, 0))))))
+    face = emit("ADVANCED_FACE('',(#%d),#%d,.T.)" % (emit("FACE_OUTER_BOUND('',#%d,.T.)" % loop), plane))
+    model = emit("SHELL_BASED_SURFACE_MODEL('',(#%d))" % emit("OPEN_SHELL('',(#%d))" % face))
+    emit("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#%d),#%d)" % (model, _EmitContext(emit, "mm", 0.1)))
+    return _StepText(rows, "short_edge.step")
+
+
 def _MakeConeStep():
     """Return a STEP file of a solid cone, as a string: radius _CONE_R at
     z = 0 and its apex _CONE_H above. The base is a plane face bounded by the
@@ -1165,6 +1191,22 @@ class TestStepToUsdSolid(unittest.TestCase):
         self.assertAlmostEqual(0.5 * (ulo + uhi), theta, delta=1e-12)
         self.assertAlmostEqual(vlo, 0.0, delta=1e-12)
         self.assertAlmostEqual(vhi, h, delta=1e-12)
+
+    def test_ShortEdgeKept(self):
+        """An edge shorter than the tolerance stays, with its two vertices
+        where the file puts them. Welding the two into one vertex moves each
+        by half the edge, and on an NX robot export that left 13 faces bounded
+        by two edges between the same two vertices: slivers that the
+        geometry validator and BGT reject."""
+        stage = self._Convert(_MakeShortEdgeSheetStep(), "short_edge")
+        prim = self._Brep(stage).GetPrim()
+        get = lambda name: list(prim.GetAttribute(name).Get())
+        self.assertAlmostEqual(get("brep:intersectTol3d")[0], 0.005, delta=1e-12)
+        self.assertEqual(len(get("edge:vertexIndices")), 5)
+        self.assertEqual(get("loop:edgeuseCount"), [5])
+        pos = sorted(tuple(round(c, 9) for c in p) for p in get("brep:vertexPoint:point:position"))
+        self.assertIn((0.0, 1.998, 0.0), pos)
+        self.assertIn((0.0, 2.0, 0.0), pos)
 
     def test_SheetBody(self):
         """A sheet body, as NAPA Designer exports a plate, converts: a
