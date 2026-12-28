@@ -32,7 +32,10 @@ the file contains:
   portion, whose normal ISO 10303-42 points against the torus formula's, is
   lowered to an exact NURBS surface of revolution.
 - **Analytic curves** — line, circle, ellipse — and **NURBS** curves, bare or
-  wrapped in `SURFACE_CURVE` / `SEAM_CURVE`.
+  wrapped in `SURFACE_CURVE` / `SEAM_CURVE`. A NURBS curve is trimmed, to its
+  edge's vertices or where a seam splits its edge, by knot insertion, which
+  keeps it the same curve whether or not its knot vector is clamped at the
+  domain's ends.
 - **Swept surfaces** — linear extrusion and revolution — lowered to NURBS with
   exact rational-arc control points.
 - **Void shells** (`BREP_WITH_VOIDS` / `ORIENTED_CLOSED_SHELL`), each cavity's

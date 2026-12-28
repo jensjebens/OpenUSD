@@ -1168,6 +1168,28 @@ class TestStepToUsdSolid(unittest.TestCase):
             p = verts[v]
             self.assertAlmostEqual(math.hypot(math.hypot(p[0], p[1]) - R, p[2]), r, delta=1e-9)
 
+    def test_TrimUnclampedCurve(self):
+        """A NURBS curve trimmed to a span of its domain is the same curve
+        over that span, unclamped or not. An NX robot export writes
+        cubic curves whose knot vectors run past their domain's ends,
+        [-0.0625, -0.0625, 0, 0, 0.0625, 0.0625, ..., 1, 1, 1.0625, 1.0625];
+        trimmed at the domain's end in the last span inside the domain, a
+        piece left its curve by up to 6.6 mm."""
+        S = stepToUsdSolid
+        knots = [-0.25, -0.25, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.25, 1.25]
+        n = len(knots) - 4
+        cps = [(math.cos(i), math.sin(1.3 * i), 0.1 * i * i) for i in range(n)]
+        weights = [1.0 + 0.1 * (i % 3) for i in range(n)]
+        cg = dict(nurb=True, order=4, vertexCount=n, knots=knots, controlVertices=cps, weights=weights)
+        for t0, t1 in ((0.6, 1.0), (0.0, 1.0), (0.25, 0.7)):
+            piece = S._trim_nurbs_curve(cg, t0, t1)
+            for i in range(21):
+                t = t0 + (t1 - t0) * i / 20
+                want = S._deboor_rational(4, knots, cps, weights, t)[0]
+                got = S._deboor_rational(4, piece["knots"], piece["controlVertices"],
+                                         piece["weights"], t)[0]
+                self.assertLess(math.dist(want, got), 1e-12, (t0, t1, t))
+
     def test_SliverKeepsAWindow(self):
         """A face that spans no angle -- a sliver between two rulings at the
         same angle -- still gets a window PAD_MIN wide about that angle:

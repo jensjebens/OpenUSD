@@ -828,13 +828,17 @@ def _invert_nurbs(cg, target, seed=None):
     return (best_t, best_r)
 
 def _insert_knot(order, knots, hcps, u, r):
+    """Insert u into the knot vector r times (The NURBS Book, A5.1), in the
+    span k with knots[k] <= u < knots[k + 1]. In an unclamped knot vector, as
+    some exporters write, the knots past the domain's end make that span
+    exist for the domain's end too; only a clamped end has none."""
     p = order - 1
     n = len(hcps) - 1
     m = n + p + 1
-    if u >= knots[n + 1]: k = n
+    if u >= knots[m]: k = n
     else:
         k = p
-        while k < n and knots[k + 1] <= u: k += 1
+        while k < m - 1 and knots[k + 1] <= u: k += 1
     s = sum(1 for kv in knots if kv == u)
     r = min(r, p - s)
     if r <= 0: return list(knots), [row[:] for row in hcps]
