@@ -73,14 +73,31 @@ the file contains:
   solid's, so a body whose faces are all styled alike shows the faces' colour.
 
 The plane-angle unit (degrees vs radians) is read from the file. Each body's length
-unit and tolerance are read from the context of the representation that holds it.
-The length unit is the one that context assigns, so a unit the file declares for
-something else (a density's metre) does not count; an inch or other
-`CONVERSION_BASED_UNIT` is read through its conversion factor. The tolerance is the
-context's `UNCERTAINTY_MEASURE` over 20, floored at 5e-4 mm. Parts declare their
-own: the 37 parts of the AmazingHand's right hand, exported by Onshape, declare
-1e-8, 2e-5, 1e-6 and 2.59e-5 m. A context that declares no uncertainty takes the
-file's, with a bounding-box fallback.
+unit and reading tolerance are read from the context of the representation that
+holds it. The length unit is the one that context assigns, so a unit the file
+declares for something else (a density's metre) does not count; an inch or other
+`CONVERSION_BASED_UNIT` is read through its conversion factor. The reading
+tolerance, at which the reader takes its decisions, is the context's
+`UNCERTAINTY_MEASURE` over 20, floored at 5e-4 mm. Parts declare their own: the 37
+parts of the AmazingHand's right hand, exported by Onshape, declare 1e-8, 2e-5,
+1e-6 and 2.59e-5 m. A context that declares no uncertainty takes the file's, with a
+bounding-box fallback.
+
+The tolerance written, `brep:intersectTol3d`, is each body's own, measured from its
+gaps: the smallest that holds every gap within the share of it SMLib's geometry
+validator allows, with a tenth to spare, and at least 5e-4 mm. The validator allows
+half for the distance from an edge's curve to the surface of a face that uses it,
+and a quarter for the distance from a vertex to the end of an edge's curve or to the
+surface's point nearest that end. The reader measures each edge at nine points, and
+between the two either side of the largest where that could be the body's largest.
+On an NX export of an industrial robot, read at 0.005 mm, the bodies get from 5e-4 mm (seven
+whose geometry meets exactly) to 0.337 mm (body_1, whose ellipse edges end 0.076 mm
+from their vertices); measuring took 80 s of the 175 s conversion.
+
+Holding every gap costs elsewhere. On the robot export at these tolerances, usd-brep
+2.0.0's geometry validator finds no gap but fails more of its other checks, among
+them 622 edges shorter than half the tolerance against 136 at 0.005 mm, and its
+tessellator fails 208 faces against 25.
 
 Lengths are written in the unit of the first body's context, as the file writes
 them, and the stage's `metersPerUnit` names it. `--units mm`, or
@@ -180,8 +197,8 @@ up on almost any production CAD file.
 **Every edge is kept.** A tolerant modeller emits an edge wherever its own
 topology has one, including where the two ends have already closed to within
 the file's declared tolerance -- an NX export of an industrial robot carries 149 edges
-that fit inside a sphere of radius `brep:intersectTol3d`, which the proposal's
-rule 7.ii forbids. The importer keeps each of them, with its two vertices where
+that fit inside a sphere of radius 0.005 mm, the tolerance it is read at, which
+the proposal's rule 7.ii forbids for a sphere of radius `brep:intersectTol3d`. The importer keeps each of them, with its two vertices where
 the file puts them. Welding the two vertices into one moves each by half the
 edge's length, up to 0.0047 mm on the robot export, and left 13 faces bounded by two
 edges between the same two vertices: slivers that the geometry validator and

@@ -2904,6 +2904,298 @@ def scale_brep(b, s):
             f["flux"] = (term * s ** 3, pt(p), tuple(c * s * s for c in A))
     return b
 
+# ================================================================ gaps and the tolerance
+#: The share of brep:intersectTol3d that SMLib's geometry validator allows a
+#: gap: half for an edge's curve to the surface of a face that uses it, a
+#: quarter for a vertex to the end of an edge's curve or to the surface at
+#: that end.
+EDGE_GAP_SHARE = 0.5
+VERTEX_GAP_SHARE = 0.25
+#: The gaps are measured at samples; the tolerance covers the largest found
+#: with this much to spare.
+GAP_MARGIN = 1.1
+
+def _deboor4(K, p, k, t, d):
+    """de Boor on p + 1 homogeneous points d (indices k - p .. k), in place."""
+    for r in range(1, p + 1):
+        for j in range(p, r - 1, -1):
+            i = k - p + j
+            den = K[i + p - r + 1] - K[i]
+            a = 0.0 if den == 0.0 else (t - K[i]) / den
+            b = 1.0 - a
+            x, y = d[j - 1], d[j]
+            d[j] = (b * x[0] + a * y[0], b * x[1] + a * y[1], b * x[2] + a * y[2], b * x[3] + a * y[3])
+    return d[p]
+
+def _knot_span(K, p, n, t):
+    if t >= K[n]:
+        return n - 1
+    k = p
+    while k < n - 1 and K[k + 1] <= t:
+        k += 1
+    return k
+
+class _NurbsSurface:
+    """A NURBS surface's points, and the point of it nearest a given one:
+    Gauss-Newton with a halving step, from the nearest points of a grid with
+    a node at each knot and one between, or from a given (u, v). A surface
+    that closes on itself in u or v wraps round in that direction rather
+    than stopping at the edge of its domain."""
+    def __init__(self, sg, starts=3):
+        self.pu, self.pv = sg["uOrder"] - 1, sg["vOrder"] - 1
+        self.nU, self.nV = sg["uVertexCount"], sg["vVertexCount"]
+        self.uK, self.vK = sg["uKnots"], sg["vKnots"]
+        self.Pw = [(c[0] * w, c[1] * w, c[2] * w, w)
+                   for c, w in zip(sg["controlVertices"], sg["weights"])]
+        self.u0, self.u1 = self.uK[self.pu], self.uK[self.nU]
+        self.v0, self.v1 = self.vK[self.pv], self.vK[self.nV]
+        self.starts = starts
+        us = self._nodes(self.uK, self.u0, self.u1)
+        vs = self._nodes(self.vK, self.v0, self.v1)
+        self.grid = [((u, v), self.at(u, v)) for u in us for v in vs]
+        cps = sg["controlVertices"]
+        size = math.dist([min(c[k] for c in cps) for k in range(3)],
+                         [max(c[k] for c in cps) for k in range(3)])
+        near = 1e-7 * size
+        self.uclosed = all(math.dist(self.at(self.u0, v), self.at(self.u1, v)) <= near for v in vs)
+        self.vclosed = all(math.dist(self.at(u, self.v0), self.at(u, self.v1)) <= near for u in us)
+
+    @staticmethod
+    def _nodes(K, lo, hi, most=33):
+        ks = sorted({k for k in K if lo <= k <= hi})
+        nodes = [ks[0]]
+        for a, b in zip(ks, ks[1:]):
+            nodes += [0.5 * (a + b), b]
+        while 1 < len(nodes) < 9:
+            nodes = [x for a, b in zip(nodes, nodes[1:]) for x in (a, 0.5 * (a + b))] + [nodes[-1]]
+        if len(nodes) > most:
+            step = (len(nodes) - 1) / (most - 1)
+            nodes = [nodes[round(i * step)] for i in range(most)]
+        return nodes
+
+    def at(self, u, v):
+        pu, pv, nV = self.pu, self.pv, self.nV
+        ku = _knot_span(self.uK, pu, self.nU, u)
+        kv = _knot_span(self.vK, pv, nV, v)
+        rows = [_deboor4(self.vK, pv, kv, v, [self.Pw[i * nV + j] for j in range(kv - pv, kv + 1)])
+                for i in range(ku - pu, ku + 1)]
+        x, y, z, w = _deboor4(self.uK, pu, ku, u, rows)
+        w = w or 1.0
+        return (x / w, y / w, z / w)
+
+    def _move(self, x, lo, hi, closed):
+        if closed:
+            return lo + (x - lo) % (hi - lo)
+        return min(max(x, lo), hi)
+
+    def _descend(self, p, u, v):
+        du_span, dv_span = self.u1 - self.u0, self.v1 - self.v0
+        hu, hv = 1e-7 * du_span, 1e-7 * dv_span
+        S = self.at(u, v)
+        d = math.dist(S, p)
+        for _ in range(30):
+            su = hu if u + hu <= self.u1 else -hu
+            sv = hv if v + hv <= self.v1 else -hv
+            Su = tuple((a - b) / su for a, b in zip(self.at(u + su, v), S))
+            Sv = tuple((a - b) / sv for a, b in zip(self.at(u, v + sv), S))
+            r = vsub(S, p)
+            a11, a12, a22 = vdot(Su, Su), vdot(Su, Sv), vdot(Sv, Sv)
+            b1, b2 = -vdot(r, Su), -vdot(r, Sv)
+            det = a11 * a22 - a12 * a12
+            if det > 1e-24 * max(a11 * a22, 1e-300):
+                du, dv = (b1 * a22 - b2 * a12) / det, (a11 * b2 - a12 * b1) / det
+            elif a11 + a22 > 0.0:
+                # A degenerate point (a pole): step down the gradient.
+                g = (b1 * b1 + b2 * b2) / ((a11 * b1 * b1 + 2 * a12 * b1 * b2 + a22 * b2 * b2) or 1.0)
+                du, dv = g * b1, g * b2
+            else:
+                break
+            if abs(du) <= 1e-9 * du_span and abs(dv) <= 1e-9 * dv_span:
+                break
+            for _ in range(8):
+                un = self._move(u + du, self.u0, self.u1, self.uclosed)
+                vn = self._move(v + dv, self.v0, self.v1, self.vclosed)
+                Sn = self.at(un, vn)
+                dn = math.dist(Sn, p)
+                if dn < d:
+                    break
+                du, dv = 0.5 * du, 0.5 * dv
+            else:
+                break
+            settled = d - dn <= 1e-6 * d
+            u, v, S, d = un, vn, Sn, dn
+            if settled or d == 0.0:
+                break
+        return S, (u, v)
+
+    def foot(self, p, seed=None):
+        """(the point of the surface nearest p, its (u, v)). From seed, the
+        (u, v) of the last point's foot with that point's gap, unless that
+        lands farther than twice the gap; then, and with no seed, from the
+        nearest few points of the grid, keeping the nearest foot."""
+        best = None
+        if seed:
+            (u, v), last = seed
+            best = self._descend(p, u, v)
+            if math.dist(best[0], p) <= 2.0 * last + 1e-9:
+                return best
+        for _, (uv, _) in sorted(((math.dist(q, p), (uv, q)) for uv, q in self.grid),
+                                 key=lambda t: t[0])[:self.starts]:
+            got = self._descend(p, *uv)
+            if best is None or math.dist(got[0], p) < math.dist(best[0], p):
+                best = got
+        return best
+
+def _surface_foot_fn(stok, sg):
+    """The point of a face's surface nearest a given point, as a function
+    foot(p, seed=None) -> (point, seed): seed is a NURBS surface's (u, v),
+    with the gap there, to start from the next point along a curve."""
+    if stok == "BrepSurfaceNurbAPI" or sg.get("nurb"):
+        p_u, p_v = sg["uOrder"] - 1, sg["vOrder"] - 1
+        if not (sg["uKnots"][sg["uVertexCount"]] > sg["uKnots"][p_u]
+                and sg["vKnots"][sg["vVertexCount"]] > sg["vKnots"][p_v]):
+            return None
+        surf = _NurbsSurface(sg)
+        def nurb(p, seed=None):
+            q, uv = surf.foot(p, seed)
+            return q, (uv, math.dist(q, p))
+        return nurb
+    o = sg["center"] if stok == "BrepSurfaceSphereAPI" else sg["origin"]
+    z = vnorm(sg["axis"])
+    x = vnorm(sg["refDirection"])
+    if stok == "BrepSurfacePlaneAPI":
+        def plane(p, seed=None):
+            h = vdot(vsub(p, o), z)
+            return tuple(p[k] - h * z[k] for k in range(3)), None
+        return plane
+    if stok == "BrepSurfaceSphereAPI":
+        R = sg["radius"]
+        def sphere(p, seed=None):
+            d = vsub(p, o)
+            n = math.sqrt(vdot(d, d))
+            e = tuple(c / n for c in d) if n > 0.0 else z
+            return tuple(o[k] + R * e[k] for k in range(3)), None
+        return sphere
+    if stok == "BrepSurfaceCylinderAPI":
+        R = sg["radius"]
+        meridian = lambda rho, h: (R, h)
+    elif stok == "BrepSurfaceConeAPI":
+        R, ca, sa = sg["radius"], math.cos(sg["semiAngle"]), math.sin(sg["semiAngle"])
+        def meridian(rho, h):
+            t = (rho - R) * sa + h * ca
+            return R + t * sa, t * ca
+    elif stok == "BrepSurfaceTorusAPI":
+        R, r = sg["majorRadius"], sg["minorRadius"]
+        def meridian(rho, h):
+            n = math.hypot(rho - R, h)
+            return (R + r * (rho - R) / n, r * h / n) if n > 0.0 else (R + r, 0.0)
+    else:
+        return None
+    def revolved(p, seed=None):
+        # The nearest point lies in the half-plane through the axis and p.
+        d = vsub(p, o)
+        h = vdot(d, z)
+        rad = tuple(d[k] - h * z[k] for k in range(3))
+        rho = math.sqrt(vdot(rad, rad))
+        e = tuple(c / rho for c in rad) if rho > 0.0 else x
+        rf, hf = meridian(rho, h)
+        return tuple(o[k] + hf * z[k] + rf * e[k] for k in range(3)), None
+    return revolved
+
+def _curve_point_fn(edge, verts):
+    """The edge's curve as a function of s in [0, 1] over its edge:range:
+    _edge_curve_fn, and a line along its own geometry."""
+    if edge["ctok"] == "BrepCurve3dLineAPI":
+        o, d = edge["geom"]["origin"], edge["geom"]["direction"]
+        t0, t1 = edge["rng"]
+        return lambda s: tuple(o[k] + (t0 + (t1 - t0) * s) * d[k] for k in range(3))
+    return _edge_curve_fn(edge, verts)
+
+def _gap_peak(fn, foot, ss, j, gaps, seed, iters=8):
+    """The largest gap between the curve fn and a surface (foot) near the
+    sample ss[j] of the samples ss, whose gaps are gaps: golden-section search
+    between the samples either side of it."""
+    a, c = ss[max(j - 1, 0)], ss[min(j + 1, len(ss) - 1)]
+    def gap(t):
+        nonlocal seed
+        p = fn(t)
+        q, seed = foot(p, seed)
+        return math.dist(q, p)
+    g = 0.6180339887498949
+    x1, x2 = c - g * (c - a), a + g * (c - a)
+    f1, f2 = gap(x1), gap(x2)
+    for _ in range(iters):
+        if f1 > f2:
+            c, x2, f2 = x2, x1, f1
+            x1 = c - g * (c - a)
+            f1 = gap(x1)
+        else:
+            a, x1, f1 = x1, x2, f2
+            x2 = a + g * (c - a)
+            f2 = gap(x2)
+    return max(gaps[j], f1, f2)
+
+def body_gaps(b, n=8):
+    """The largest edge gap and the largest vertex gap of the brep dict b
+    (extract_brep), in its own unit, as SMLib's geometry validator measures
+    them. An edge gap is the distance from an edge's curve to the surface
+    of a face that uses it: at n + 1 points along it, and, for the edges
+    whose largest sample is over 0.7 of the body's, between the two samples
+    either side of it. A vertex gap is the distance from a vertex to the end
+    of an edge's curve that ends at it, or to the surface's point nearest
+    that end, for each face that uses the edge; a vertex loop's vertex to
+    its face's surface."""
+    verts, edges = b["verts"], b["edges"]
+    curves = {}
+    tops = []
+    edge_gap = vertex_gap = 0.0
+    li = eo = 0
+    for face in b["faces"]:
+        foot = _surface_foot_fn(face["stok"], face["geom"])
+        for _ in range(face["loopCount"]):
+            k = b["loops"][li]
+            if k == 0 and foot:
+                p = verts[b["loop_vidx"][li]]
+                vertex_gap = max(vertex_gap, math.dist(foot(p)[0], p))
+            seed = None
+            for eu in b["edgeuses"][eo:eo + k]:
+                ei = eu["edge"]
+                e = edges[ei]
+                if ei not in curves:
+                    curves[ei] = _curve_point_fn(e, verts)
+                fn = curves[ei]
+                if fn is None or foot is None:
+                    seed = None
+                    continue
+                # Along the loop, so that each edge starts where the last
+                # one ended, at the foot found there.
+                ss = [i / n for i in range(n + 1)]
+                if eu["orient"] != "same":
+                    ss.reverse()
+                gaps = []
+                for s in ss:
+                    c = fn(s)
+                    q, seed = foot(c, seed)
+                    gaps.append(math.dist(q, c))
+                    if s in (0.0, 1.0):
+                        v = verts[e["v"][0 if s == 0.0 else 1]]
+                        vertex_gap = max(vertex_gap, math.dist(c, v), math.dist(q, v))
+                j = max(range(n + 1), key=gaps.__getitem__)
+                if gaps[j] > 0.7 * edge_gap:
+                    edge_gap = max(edge_gap, gaps[j])
+                    tops.append((gaps[j], fn, foot, ss, j, gaps))
+            eo += k
+            li += 1
+    for top, fn, foot, ss, j, gaps in [t for t in tops if t[0] > 0.7 * edge_gap and t[0] > 0.0]:
+        edge_gap = max(edge_gap, _gap_peak(fn, foot, ss, j, gaps, None))
+    return edge_gap, vertex_gap
+
+def gap_tolerance(b, floor):
+    """The smallest brep:intersectTol3d, at least floor, that holds every
+    gap of b within the share of it SMLib's validator allows (body_gaps)."""
+    eg, vg = body_gaps(b)
+    return max(floor, GAP_MARGIN * eg / EDGE_GAP_SHARE, GAP_MARGIN * vg / VERTEX_GAP_SHARE)
+
 # ================================================================ USD authoring (pxr)
 def _v3d(triples): return Vt.Vec3dArray([Gf.Vec3d(p[0], p[1], p[2]) for p in triples])
 def _v3f(triples): return Vt.Vec3fArray([Gf.Vec3f(p[0], p[1], p[2]) for p in triples])
@@ -3566,20 +3858,23 @@ PARTS = "Parts"
 class _BodySource:
     """Each body of a file, read in its own unit and written in the stage's.
 
-    A body's length unit and tolerance come from the context of the
+    A body's length unit and reading tolerance come from the context of the
     representation that holds it (body_contexts): its length unit, else the
     file's, and its declared uncertainty over 20, floored at
     MIN_INTERSECT_TOL, as derive_tolerance takes the file's. A context that
     declares no uncertainty falls back to derive_tolerance's for the whole
     file. The reader takes every decision in the body's own unit (Config), and
-    scale_brep then writes the result in the stage's. tolerances counts the
-    bodies by (brep:intersectTol3d in the stage's unit, where it came from)."""
+    scale_brep then writes the result in the stage's. The brep:intersectTol3d
+    written is the body's own: the smallest that holds its measured gaps,
+    floored at MIN_INTERSECT_TOL (gap_tolerance). tolerances counts the bodies
+    by (where the reading tolerance came from) and lists the written ones, in
+    the stage's unit."""
     def __init__(self, rd, ents, angle_scale, file_mpu, stage_mpu):
         self.rd, self.ents, self.angle_scale = rd, ents, angle_scale
         self.file_mpu, self.stage_mpu = file_mpu, stage_mpu
         self.ctx = body_contexts(rd)
         self._file_tol = {}
-        self.tolerances = Counter()
+        self.tolerances = {}
 
     def mpu(self, s):
         """Metres per unit of body s's own lengths."""
@@ -3605,10 +3900,10 @@ class _BodySource:
         brep:intersectTol3d in that unit."""
         cfg, src = self.config(s)
         scale = self.mpu(s) / self.stage_mpu
-        b = scale_brep(extract_brep(self.rd, cfg, [s]), scale)
-        tol = cfg.intersect_tol * scale
-        self.tolerances[(tol, src)] += 1
-        return b, tol
+        b = extract_brep(self.rd, cfg, [s])
+        tol = gap_tolerance(b, MIN_INTERSECT_TOL * cfg.mm) * scale
+        self.tolerances.setdefault((cfg.intersect_tol * scale, src), []).append(tol)
+        return scale_brep(b, scale), tol
 
 def _emit_bodies(stage, path, bodies, source, colours, verbose=False):
     """Author the bodies (solid and sheet ids) as BrepArray children of the
@@ -3807,9 +4102,13 @@ def convert(inp, out, up_axis="Z", meters_per_unit=None, verbose=True):
     if not layer.Export(out):
         raise SystemExit(f"cannot write {out}")
     if verbose:
-        for (tol, src), n in sorted(source.tolerances.items()):
-            print(f"  intersectTol3d {tol:g} ({tol * stage_mpu * 1000:g} mm) on {n} "
-                  f"body(ies), from {src}")
+        for (tol, src), tols in sorted(source.tolerances.items()):
+            lo, hi = min(tols), max(tols)
+            print(f"  read at {tol:g} ({tol * stage_mpu * 1000:g} mm), from {src}: {len(tols)} "
+                  f"body(ies), intersectTol3d from their gaps "
+                  + (f"{lo:g}" if hi == lo else f"{lo:g} to {hi:g}")
+                  + f" ({lo * stage_mpu * 1000:g}" + ("" if hi == lo else f" to {hi * stage_mpu * 1000:g}")
+                  + " mm)")
         nb = sum(len(k) for k in parts) + len(loose)
         print(f"wrote {out} ({nb} BrepArray prim(s)"
               + (f": {len(parts)} part(s) under /World/{PARTS}, {len(loose)} outside the assembly"

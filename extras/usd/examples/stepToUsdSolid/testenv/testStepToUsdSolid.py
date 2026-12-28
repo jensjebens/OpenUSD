@@ -11,7 +11,7 @@
 # evaluating surfaces. The STEP input is generated here so the test carries no
 # binary fixture.
 
-import math, os, shutil, sys, tempfile, unittest
+import contextlib, io, math, os, re, shutil, sys, tempfile, unittest
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdSolid, UsdValidation
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -480,13 +480,12 @@ def _MakeAssemblyStep(parts, placements):
 _CONE_R, _CONE_H = 5.0, 10.0
 
 
-def _MakeShortEdgeSheetStep():
-    """Return a STEP file of one planar sheet in millimetres, accuracy 0.1 mm:
-    a 3 x 2 rectangle whose left side has a vertex 0.002 mm below its top
-    corner, so that its boundary has an edge shorter than the 0.005 mm the
-    converter derives from that accuracy."""
+def _MakePolygonSheetStep(V, name):
+    """Return a STEP file of one sheet in millimetres, accuracy 0.1 mm: a
+    face of the plane z = 0 bounded by lines through the vertices V, in
+    order. A vertex off the plane leaves a gap between it, and the lines
+    that end at it, and the face's surface."""
     rows, emit, point, direction, unitVector = _StepRows()
-    V = [(0, 0, 0), (3, 0, 0), (3, 2, 0), (0, 2, 0), (0, 1.998, 0)]
     pts = [emit(point(v)) for v in V]
     vtx = [emit("VERTEX_POINT('',#%d)" % p) for p in pts]
     oriented = []
@@ -499,11 +498,20 @@ def _MakeShortEdgeSheetStep():
         oriented.append(emit("ORIENTED_EDGE('',*,*,#%d,.T.)" % curve))
     loop = emit("EDGE_LOOP('',(%s))" % ",".join("#%d" % e for e in oriented))
     plane = emit("PLANE('',#%d)" % emit("AXIS2_PLACEMENT_3D('',#%d,#%d,#%d)" % (
-        emit(point(V[0])), emit(direction((0, 0, 1))), emit(direction((1, 0, 0))))))
+        emit(point((0, 0, 0))), emit(direction((0, 0, 1))), emit(direction((1, 0, 0))))))
     face = emit("ADVANCED_FACE('',(#%d),#%d,.T.)" % (emit("FACE_OUTER_BOUND('',#%d,.T.)" % loop), plane))
     model = emit("SHELL_BASED_SURFACE_MODEL('',(#%d))" % emit("OPEN_SHELL('',(#%d))" % face))
     emit("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#%d),#%d)" % (model, _EmitContext(emit, "mm", 0.1)))
-    return _StepText(rows, "short_edge.step")
+    return _StepText(rows, name)
+
+
+def _MakeShortEdgeSheetStep():
+    """Return a STEP file of one planar sheet in millimetres, accuracy 0.1 mm:
+    a 3 x 2 rectangle whose left side has a vertex 0.002 mm below its top
+    corner, so that its boundary has an edge shorter than the 0.005 mm the
+    converter reads it at, that accuracy over 20."""
+    return _MakePolygonSheetStep([(0, 0, 0), (3, 0, 0), (3, 2, 0), (0, 2, 0), (0, 1.998, 0)],
+                                 "short_edge.step")
 
 
 def _MakeConeStep():
@@ -787,12 +795,38 @@ class TestStepToUsdSolid(unittest.TestCase):
         self.assertEqual(len(brep.GetVertexPointTypeAttr().Get()), 8)
         self.assertEqual(len(brep.GetEdgeVertexIndicesAttr().Get()), 12)
 
-    def test_ToleranceFromStep(self):
-        """brep:intersectTol3d comes from the file's
-        UNCERTAINTY_MEASURE_WITH_UNIT, not from a hard-coded default."""
-        tol = self._Brep().GetBrepIntersectTol3dAttr().Get()
+    def test_ToleranceHoldsTheGaps(self):
+        """brep:intersectTol3d is the smallest that holds the body's gaps
+        within the shares of it SMLib's geometry validator allows. A corner
+        of a planar sheet 0.01 mm off its plane is a vertex gap, which may
+        take a quarter, so the sheet gets 1.1 x 4 x 0.01 mm. A body whose
+        geometry meets exactly gets the 5e-4 mm floor."""
+        S = stepToUsdSolid
+        lifted = self._Convert(_MakePolygonSheetStep(
+            [(0, 0, 0), (3, 0, 0), (3, 2, 0.01), (0, 2, 0)], "lifted.step"), "lifted")
+        tol = UsdSolid.BrepArray(self._Breps(lifted)[0]).GetBrepIntersectTol3dAttr().Get()
         self.assertEqual(len(tol), 1, "one tolerance per Brep")
-        self.assertGreater(tol[0], 0.0)
+        self.assertAlmostEqual(tol[0], S.GAP_MARGIN * 0.01 / S.VERTEX_GAP_SHARE, delta=1e-9)
+        self._AssertValid(lifted)
+        self.assertAlmostEqual(self._Brep().GetBrepIntersectTol3dAttr().Get()[0], 5e-4, delta=1e-12)
+
+    def test_NurbsSurfaceFoot(self):
+        """The point of a NURBS surface nearest a point off it: a rational
+        quarter cylinder of radius 1, and a point at radius 1.01 and 30
+        degrees, 0.3 up its axis, whose foot is at radius 1 straight in."""
+        S = stepToUsdSolid
+        w = math.sqrt(0.5)
+        arc = [(1, 0), (1, 1), (0, 1)]
+        sg = dict(nurb=True, uOrder=3, vOrder=2, uVertexCount=3, vVertexCount=2,
+                  uKnots=[0, 0, 0, 1, 1, 1], vKnots=[0, 0, 1, 1],
+                  controlVertices=[(x, y, z) for x, y in arc for z in (0.0, 1.0)],
+                  weights=[1.0, 1.0, w, w, 1.0, 1.0])
+        foot = S._surface_foot_fn("BrepSurfaceNurbAPI", sg)
+        a = math.radians(30)
+        p = (1.01 * math.cos(a), 1.01 * math.sin(a), 0.3)
+        q, _ = foot(p)
+        self.assertAlmostEqual(math.dist(p, q), 0.01, delta=1e-7)
+        self.assertLess(math.dist(q, (math.cos(a), math.sin(a), 0.3)), 1e-6)
 
     def test_ValidatorsFindNothing(self):
         """The authored BrepArray satisfies every usdSolid validator."""
@@ -972,19 +1006,30 @@ class TestStepToUsdSolid(unittest.TestCase):
 
     def test_EachPartInItsOwnContext(self):
         """Each part is read in the context of the representation that holds
-        it: its tolerance is that context's uncertainty over 20, floored at
-        5e-4 mm, and its lengths are in that context's unit. A part in metres
-        placed in an assembly in millimetres keeps its size and lands where
-        the assembly's millimetres put it."""
-        st = self._Convert(_MakeAssemblyStep(
-            [("fine", "mm", 1e-3, None), ("coarse", "mm", 0.1, None), ("metric", "m", 2e-5, None)],
-            [(0, (0, 0, 0)), (1, (20, 0, 0)), (2, (40, 0, 0))]), "contexts")
+        it: at that context's uncertainty over 20, floored at 5e-4 mm, and in
+        that context's unit. A part in metres placed in an assembly in
+        millimetres keeps its size and lands where the assembly's
+        millimetres put it. The boxes meet exactly, so each is written with
+        the 5e-4 mm floor whatever it was read at."""
+        stepPath = os.path.join(self._dir, "contexts.step")
+        usdPath = os.path.join(self._dir, "contexts.usda")
+        with open(stepPath, "w") as f:
+            f.write(_MakeAssemblyStep(
+                [("fine", "mm", 1e-3, None), ("coarse", "mm", 0.1, None), ("metric", "m", 2e-5, None)],
+                [(0, (0, 0, 0)), (1, (20, 0, 0)), (2, (40, 0, 0))]))
+        report = io.StringIO()
+        with contextlib.redirect_stdout(report):
+            stepToUsdSolid.convert(stepPath, usdPath, verbose=True)
+        read = sorted(float(x) for x in re.findall(r"read at (\S+) \(", report.getvalue()))
+        self.assertEqual(len(read), 3, report.getvalue())
+        for got, want in zip(read, (5e-4, 1e-3, 5e-3)):
+            self.assertAlmostEqual(got, want, delta=1e-12)
+        st = Usd.Stage.Open(usdPath)
         self.assertEqual(UsdGeom.GetStageMetersPerUnit(st), 0.001)
         tol = {p.GetParent().GetName(): p.GetAttribute("brep:intersectTol3d").Get()[0]
                for p in self._Breps(st)}
-        self.assertAlmostEqual(tol["fine__1"], 5e-4, delta=1e-12)
-        self.assertAlmostEqual(tol["coarse__1"], 5e-3, delta=1e-12)
-        self.assertAlmostEqual(tol["metric__1"], 1e-3, delta=1e-12)
+        for name in ("fine__1", "coarse__1", "metric__1"):
+            self.assertAlmostEqual(tol[name], 5e-4, delta=1e-12, msg=name)
         prim = st.GetPrimAtPath("/World/root/metric__1/brep")
         M = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
         xs = [M.Transform(p)[0] for p in prim.GetAttribute("brep:vertexPoint:point:position").Get()]
@@ -1215,15 +1260,14 @@ class TestStepToUsdSolid(unittest.TestCase):
         self.assertAlmostEqual(vhi, h, delta=1e-12)
 
     def test_ShortEdgeKept(self):
-        """An edge shorter than the tolerance stays, with its two vertices
-        where the file puts them. Welding the two into one vertex moves each
-        by half the edge, and on an NX robot export that left 13 faces bounded
-        by two edges between the same two vertices: slivers that the
-        geometry validator and BGT reject."""
+        """An edge shorter than the tolerance the file is read at stays,
+        with its two vertices where the file puts them. Welding the two into
+        one vertex moves each by half the edge, and on an NX robot export that
+        left 13 faces bounded by two edges between the same two vertices:
+        slivers that the geometry validator and BGT reject."""
         stage = self._Convert(_MakeShortEdgeSheetStep(), "short_edge")
         prim = self._Brep(stage).GetPrim()
         get = lambda name: list(prim.GetAttribute(name).Get())
-        self.assertAlmostEqual(get("brep:intersectTol3d")[0], 0.005, delta=1e-12)
         self.assertEqual(len(get("edge:vertexIndices")), 5)
         self.assertEqual(get("loop:edgeuseCount"), [5])
         pos = sorted(tuple(round(c, 9) for c in p) for p in get("brep:vertexPoint:point:position"))
@@ -1286,13 +1330,14 @@ class TestStepToUsdSolid(unittest.TestCase):
                                            meters_per_unit=0.01)), 0.01)
 
     def test_ToleranceInTheFilesUnit(self):
-        """brep:intersectTol3d is the declared accuracy over 20 in the file's own
-        unit, and its millimetre floor scales with the unit: a sheet in metres
-        declaring 1 mm gets 0.05 mm, one declaring 1 nm the 5e-4 mm floor."""
-        for unc, want in ((1e-3, 5e-5), (1e-9, 5e-7)):
+        """brep:intersectTol3d is in the file's own unit, and its millimetre
+        floor scales with the unit: a sheet in metres whose geometry meets
+        exactly gets 5e-7 m, the 5e-4 mm floor, whatever accuracy it
+        declares."""
+        for unc in (1e-3, 1e-9):
             st = self._Convert(_MakeSheetStep(uncertainty=unc), "tolerance_%g" % unc)
             tol = UsdSolid.BrepArray(self._Breps(st)[0]).GetBrepIntersectTol3dAttr().Get()
-            self.assertAlmostEqual(tol[0], want, delta=want * 1e-9)
+            self.assertAlmostEqual(tol[0], 5e-7, delta=5e-16)
 
     def test_SheetPartsKeepTheirProduct(self):
         """A sheet that is a part's only body is named after its PRODUCT. A part
